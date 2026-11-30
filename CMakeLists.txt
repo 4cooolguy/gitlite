@@ -13,7 +13,11 @@ add_executable(gitlite
     src/GitliteException.cpp
     src/Repository.cpp
     src/SomeObj.cpp
-    src/Utils.cpp)
+    src/Utils.cpp
+    src/ObjStore.cpp
+    src/Index.cpp
+    src/Refs.cpp
+    src/Ignore.cpp)
 
 # 头文件目录
 target_include_directories(gitlite PRIVATE include)

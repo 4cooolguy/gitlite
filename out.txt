@@ -1,0 +1,11 @@
+testing/samples/1-add-01.in:
+command/check: commit "unchanged add"
+Expected:
+No changes added to the commit.
+Actual:
+
+Diff:
+--- expected
++++ actual
+@@ -1 +0,0 @@
+-No changes added to the commit.

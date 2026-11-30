@@ -4,14 +4,15 @@
 #include <sys/stat.h>
 #include <cstring>
 
-/** Assorted utilities.
+/** 通用工具函数集合（课程提供，只改了注释，代码不变）。
  *
- * Give this file a good read as it provides several useful utility functions
- * to save you some time.
+ * 需要"算哈希 / 读写文件 / 判断文件是否存在 / 建目录 / 列目录 /
+ * 打印并退出"时，都从这里找现成的函数，不要自己重写。
  */
 
-// SHA1 implementation
+// ===== SHA-1 的实现（课程提供）。外部只需用下面的 Utils::sha1 系列。 =====
 namespace SHA1 {
+    // 把 A~E 五个寄存器恢复成 SHA-1 的初始常量，每次计算前都要调用。
     void SHA::reset() {
         A = 0x67452301;
         B = 0xEFCDAB89;
@@ -20,6 +21,8 @@ namespace SHA1 {
         E = 0xC3D2E1F0;
     }
     
+    // 补位（padding）：末尾先放一个 0x80 字节，再补 0 直到长度是 64 的倍数，
+    // 最后 8 个字节写入原始消息的比特数（大端序）。
     std::string SHA::padding(std::string message) {
         int originalLength = message.length();
         int newLength = ((originalLength + 8) + 63) / 64 * 64;
@@ -34,14 +37,17 @@ namespace SHA1 {
         return newMessage;
     }
     
+    // 把一个 char 当成"无符号字节"转成 32 位字（先转 uint8_t，防止负数符号扩展）。
     SHA::WORD SHA::charToWord(char ch) {
         return (BYTE)ch;
     }
     
+    // 循环左移 n 位（名字叫左移，实际是 rotate left：移出的高位补回低位）。
     SHA::WORD SHA::shiftLeft(WORD x, int n) {
         return (x >> (32 - n)) | (x << n);
     }
     
+    // 从当前 64 字节块读出前 16 个字（大端），再扩展出第 16~79 个字。
     void SHA::getWord(std::string& message, int index) {
         for(int i = 0; i < 16; i++) {
             Word[i] = (charToWord(message[index + 4*i]) << 24) + 
@@ -54,10 +60,12 @@ namespace SHA1 {
         }
     }
     
+    // 构造：先给 80 个扩展字分配空间，并重置寄存器。
     SHA::SHA() : Word(80) {
         reset();
     }
     
+    // 第 t 轮使用的常量 K（共 80 轮，每 20 轮换一个常量）。
     SHA::WORD SHA::kt(int t) {
         if (t < 20)
             return 0x5a827999;
@@ -69,6 +77,7 @@ namespace SHA1 {
             return 0xca62c1d6;
     }
     
+    // 第 t 轮使用的逻辑函数 f（共 80 轮，每 20 轮换一个公式）。
     SHA::WORD SHA::ft(int t, WORD B, WORD C, WORD D) {
         if (t < 20)
             return (B & C) | ((~B) & D);
@@ -80,6 +89,7 @@ namespace SHA1 {
             return B ^ C ^ D;
     }
     
+    // 主流程：补位 → 每 64 字节做 80 轮压缩 → 把 A~E 拼成 40 位小写十六进制。
     std::string SHA::sha(std::string message) {
         reset();
         message = padding(message);
@@ -111,50 +121,58 @@ namespace SHA1 {
         return ss.str();
     }
     
+    // 全局唯一的 SHA 实例；sha() 开头会 reset，所以可以反复调用。
     SHA sha;
     
+    // 对单个字符串求 SHA-1。
     std::string sha1(std::string message) {
         return sha.sha(message);
     }
     
+    // 两段先拼接再求 SHA-1（std::string 拼接是二进制安全的，'\0' 会保留）。
     std::string sha1(std::string s1, std::string s2) {
         return sha1(s1 + s2);
     }
     
+    // 四段先拼接再求 SHA-1。
     std::string sha1(std::string s1, std::string s2, std::string s3, std::string s4) {
         return sha1(s1 + s2 + s3 + s4);
     }
 }
 
-/* SHA-1 HASH VALUES. */
-/** Returns the SHA-1 hash of the concatenation of VALS, which may
- *  be any mixture of byte arrays and Strings. */
+/* ===== SHA-1 哈希值 ===== */
+
+/** 返回 s1 的 SHA-1，形式为 40 位小写十六进制。
+ *  二进制安全：s1 里即使含 '\0' 也会全部参与计算。 */
 std::string Utils::sha1(const std::string& s1) {
     return SHA1::sha1(s1);
 }
 
+/** 返回 s1+s2 拼接后的 SHA-1。 */
 std::string Utils::sha1(const std::string& s1, const std::string& s2) {
     return SHA1::sha1(s1, s2);
 }
 
+/** 返回 s1+s2+s3+s4 拼接后的 SHA-1。 */
 std::string Utils::sha1(const std::string& s1, const std::string& s2, 
                        const std::string& s3, const std::string& s4) {
     return SHA1::sha1(s1, s2, s3, s4);
 }
 
-/** Returns the SHA-1 hash of the concatenation of the strings in VALS. */
+/** 返回字节数组 data 全部内容拼接后的 SHA-1（二进制安全）。 */
 std::string Utils::sha1(const std::vector<unsigned char>& data) {
     std::string str(data.begin(), data.end());
     return SHA1::sha1(str);
 }
 
-/* FILE DELETION */
-/** Deletes FILE if it exists and is not a directory.  Returns true
-*  if FILE was deleted, and false otherwise.  Refuses to delete FILE
-*  and throws IllegalArgumentException unless the directory designated by
-*  FILE also contains a directory named .gitlite. */
+/* ===== 删除文件 ===== */
+
+/** 删除 filepath 指向的文件，仅当它是普通文件。
+ *  安全限制：如果它所在目录里没有 .gitlite，则拒绝删除并抛异常，
+ *  防止误删仓库外的文件。
+ *  真删掉了返回 true；文件不存在或不是普通文件返回 false。 */
 bool Utils::restrictedDelete(const std::string& filepath) {
-    // Extract parent directory
+    // 找出父目录
     size_t pos = filepath.find_last_of("/\\");
     std::string parentDir = (pos == std::string::npos) ? "." : filepath.substr(0, pos);
     std::string gitliteDir = parentDir + "/.gitlite";
@@ -169,10 +187,10 @@ bool Utils::restrictedDelete(const std::string& filepath) {
     return false;
 }
 
- /* READING AND WRITING FILE CONTENTS */
-/** Return the entire contents of FILE as a byte array.  FILE must
- *  be a normal file.  Throws IllegalArgumentException
- *  in case of problems. */
+ /* ===== 读写文件内容 ===== */
+
+/** 把 filepath 的全部内容读成字节数组（二进制方式，不做换行转换）。
+ *  不是普通文件或打不开时抛异常。 */
 std::vector<unsigned char> Utils::readContents(const std::string& filepath) {
     if (!isFile(filepath)) {
         throw std::invalid_argument("must be a normal file");
@@ -193,20 +211,17 @@ std::vector<unsigned char> Utils::readContents(const std::string& filepath) {
     return contents;
 }
 
-/** Return the entire contents of FILE as a String.  FILE must
- *  be a normal file.  Throws IllegalArgumentException
- *  in case of problems. */
+/** 把 filepath 的内容读成 std::string（同样是二进制读取，'\0' 不会被截断）。 */
 std::string Utils::readContentsAsString(const std::string& filepath) {
     auto contents = readContents(filepath);
     return std::string(contents.begin(), contents.end());
 }
 
-/** Write the result of concatenating the bytes in CONTENTS to FILE,
- *  creating or overwriting it as needed.  Each object in CONTENTS may be
- *  either a String or a byte array.  Throws IllegalArgumentException
- *  in case of problems. */
+/** 把 content 写入 filepath：不存在就新建，存在就整个覆盖。
+ *  父目录不存在会自动创建；按 content.size() 写入，'\0' 也会写进去。
+ *  打不开文件时抛异常。 */
 void Utils::writeContents(const std::string& filepath, const std::string& content) {
-    // Create parent directories if needed
+    // 父目录不存在就先建出来
     size_t pos = filepath.find_last_of("/\\");
     if (pos != std::string::npos) {
         std::string parentDir = filepath.substr(0, pos);
@@ -221,8 +236,9 @@ void Utils::writeContents(const std::string& filepath, const std::string& conten
     file.write(content.c_str(), content.size());
 }
 
+/** 同上，只是内容以字节数组给出。 */
 void Utils::writeContents(const std::string& filepath, const std::vector<unsigned char>& content) {
-    // Create parent directories if needed
+    // 父目录不存在就先建出来
     size_t pos = filepath.find_last_of("/\\");
     if (pos != std::string::npos) {
         std::string parentDir = filepath.substr(0, pos);
@@ -237,9 +253,8 @@ void Utils::writeContents(const std::string& filepath, const std::vector<unsigne
     file.write(reinterpret_cast<const char*>(content.data()), content.size());
 }
 
-/** Returns a list of the names of all plain files in the directory DIR, in
-*  order as C++ Strings.  Returns null if DIR does
-*  not denote a directory. */
+/** 列出目录 dirPath 下所有"普通文件"的名字：不含子目录，不含 . 和 ..，
+ *  并按字典序排好。目录不存在或打不开时返回空列表（不抛异常）。 */
 std::vector<std::string> Utils::plainFilenamesIn(const std::string& dirPath) {
     std::vector<std::string> files;
     
@@ -250,7 +265,7 @@ std::vector<std::string> Utils::plainFilenamesIn(const std::string& dirPath) {
     
     struct dirent* entry;
     while ((entry = readdir(dir)) != nullptr) {
-        if (entry->d_type == DT_REG) { // Regular file
+        if (entry->d_type == DT_REG) { // 只收普通文件
             files.push_back(std::string(entry->d_name));
         }
     }
@@ -260,10 +275,10 @@ std::vector<std::string> Utils::plainFilenamesIn(const std::string& dirPath) {
     return files;
 }
 
-/* OTHER FILE UTILITIES */
+/* ===== 其它文件工具 ===== */
 
-/** Return the concatenation of FIRST and SECOND into a File path,
- *  handling empty strings and path separators appropriately. */
+/** 把 first、second 拼成一条路径：自动跳过空串、避免重复斜杠，
+ *  不会拼出 "a//b"。 */
 std::string Utils::join(const std::string& first, const std::string& second) {
     if (first.empty()) return second;
     if (second.empty()) return first;
@@ -274,33 +289,34 @@ std::string Utils::join(const std::string& first, const std::string& second) {
     return first + "/" + second;
 }
 
+/** 三段版本的 join。 */
 std::string Utils::join(const std::string& first, const std::string& second, const std::string& third) {
     return join(join(first, second), third);
 }
 
-/** Returns a byte array containing the serialized contents of OBJ. */
+/** 把 std::string 原样转成字节数组（内容不变，只是换个类型）。 */
 std::vector<unsigned char> Utils::serialize(const std::string& obj) {
     return std::vector<unsigned char>(obj.begin(), obj.end());
 }
 
-/** Print a message composed from MSG and ARGS as for the String.format
- *  method, followed by a newline. */
+/** 打印一行（自带换行并刷新输出）。 */
 void Utils::message(const std::string& msg) {
     std::cout << msg << std::endl;
 }
 
+/** 打印 msg，然后立刻结束程序——注意退出码是 0（这是测试期望的行为）。 */
 void Utils::exitWithMessage(const std::string& msg) {
     message(msg);
     std::exit(0);
 }
 
-/** Returns true if PATH exists as a file or directory. */
+/** 路径存在就返回 true（文件或目录都算）。 */
 bool Utils::exists(const std::string& path) {
     struct stat buffer;
     return (stat(path.c_str(), &buffer) == 0);
 }
 
-/** Returns true if PATH exists and is a regular file. */
+/** 存在且是普通文件才返回 true（目录返回 false）。 */
 bool Utils::isFile(const std::string& path) {
     struct stat buffer;
     if (stat(path.c_str(), &buffer) != 0) {
@@ -309,7 +325,7 @@ bool Utils::isFile(const std::string& path) {
     return S_ISREG(buffer.st_mode);
 }
 
-/** Returns true if PATH exists and is a directory. */
+/** 存在且是目录才返回 true（普通文件返回 false）。 */
 bool Utils::isDirectory(const std::string& path) {
     struct stat buffer;
     if (stat(path.c_str(), &buffer) != 0) {
@@ -318,9 +334,8 @@ bool Utils::isDirectory(const std::string& path) {
     return S_ISDIR(buffer.st_mode);
 }
 
-/** Recursively creates all directories in PATH if they don't exist.
- *  Returns true if all directories were created or already exist,
- *  false otherwise. */
+/** 递归创建整条路径：父目录不存在会先建父目录。
+ *  全部创建成功或本来就有，返回 true。 */
 bool Utils::createDirectories(const std::string& path) {
     if (path.empty()) return true;
     if (isDirectory(path)) return true;

@@ -1,212 +1,405 @@
 # Gitlite 设计文档
 
-SJTU CS1965-01 2026 Fall Project 3 · C++17 · 构建产物 `build/gitlite`
-
-> 本文档按 README「设计文档」一节要求的三块组织：
-> 1. 类的定义与变量作用　2. 类的工作原理与边界情况　3. 持久化实现（`.gitlite` 布局与序列化方式）
-> 当前进度：第 1、3 节已定稿，第 2 节的状态模型、命令矩阵与检查顺序已定稿，
-> 各命令的算法细节随实现阶段补写（见 2.5）。
+本仓库位于 `C:\c++\gitlite-main`，实现了一个简化版 Git。本文档按“架构 → 实现原理 → 持久化”三个层次，逐行解释当前代码为什么这样写。
 
 ---
 
-## 1. 类的定义与变量作用
+## 1. 总体架构与类的职责
 
-### 1.1 划分原则
+### 1.1 文件组织
 
-`main.cpp` 与 `include/SomeObj.h` 是评测接口，签名一字不改。`SomeObj` 因此被压成**纯粹的编排层**：
-每个方法只做「取参数 → 调下面各协作类 → 输出」，不含业务判断、不直接碰文件系统。
-这样 `status` 的分段逻辑改了不必去找 `commit`，也满足规范「上层对象之间的交互避免使用底层操作」。
+| 文件 | 作用 |
+|---|---|
+| `main.cpp` | 命令入口：参数校验、命令分派、错误消息优先级控制 |
+| `include/SomeObj.h` + `src/SomeObj.cpp` | 全部命令的实现；`SomeObj.cpp` 内还有一批静态辅助函数 |
+| `include/Utils.h` + `src/Utils.cpp` | SHA-1、文件读写、目录操作、路径拼接、打印与退出 |
+| `include/Repository.h` + `src/Repository.cpp` | 只返回 `.gitlite` 目录名（`main.cpp` 的 `checkCWD` 依赖它） |
+| `include/ObjStore.h` + `src/ObjStore.cpp` | blob / commit 对象的存储、读取、路径计算、存在性判断 |
+| `include/Refs.h` + `src/Refs.cpp` | HEAD、分支、标签的读写与列举 |
+| `include/Index.h` + `src/Index.cpp` | 暂存区：`added`（文件名 → blob id）和 `removed`（文件名集合） |
+| `include/Commit.h` + `src/Commit.cpp` | 唯一接口 `GetSnapshot(payload)`：从 commit 载荷解析出快照表 |
+| `include/Ignore.h` + `src/Ignore.cpp` | 读取 `.gitliteignore`，按“最后一条匹配规则”决定是否忽略 |
 
-不建 `Blob` 类：blob 没有内部结构（它就是一段字节），做成类只会多一层空转发，
-因此由 `ObjectStore` 提供一对 `storeBlob` / `readBlob` 方法即可。
-骨架建议的 `Commit`、`Repository` 保留，其余可自由增删。
+### 1.2 命令入口 `main.cpp`
 
-### 1.2 各类职责
+`main.cpp` 是课程提供的骨架，**不可修改**。它只做三件事：
 
-| 类 | 主要变量 | 作用 |
-|---|---|---|
-| `SomeObj` | 无状态 | 命令门面，20 个命令各对应一个方法 |
-| `Repository` | 静态：各子路径常量 | 仓库状态总入口；`getGitliteDir()` **必须保留**（`main.cpp` 的 `checkCWD` 依赖它） |
-| `ObjectStore` | 静态方法族；无实例状态 | `pathOf(id)`（拆成前 2 位目录 + 后 38 位文件名）、blob/commit 存取、幂等写入、存在性判断 |
-| `Refs` | 静态方法族 | `HEAD` 读写、分支头读写与列举、标签读写与列举、远程跟踪分支与远程配置读写；顶层命名空间互查（分支名 vs 远程名）在此实现 |
-| `Index` | `std::map<std::string,std::string> added`；`std::set<std::string> removed` | 暂存区。两个容器都必须用有序版本（见 3.3）；负责自身持久化与 `clear()` |
-| `Commit` | `id`、`timestamp`、`message`、`std::vector<std::string> parents`、`std::map<std::string,std::string> snapshot` | 提交的内存表示 + 序列化/解析；`parents` 必须是 `vector`（父顺序有语义），`snapshot` 必须是 `map` |
-| `Worktree` | 无 | 工作目录根下的普通文件列表与读写；把「提交跟踪 / 暂存 / 工作区存在」三态判断集中成几个谓词 |
-| `IgnoreRules` | `std::vector<Rule>`，按文件中出现顺序保留 | 解析 `.gitliteignore`；`isIgnored(name)` 取**最后一条**匹配规则的效果 |
-| `RevisionResolver` | 静态方法族 | revision → 提交 id（标签优先 → 完整 id → 前缀，多命中取字典序最小）；分支名解析走 `Refs`，不复用此函数 |
-| `LogFormat` | 静态方法族 | 单条提交日志的格式化 + Unix 秒 → `EEE MMM dd HH:mm:ss yyyy Z` 的本地时区转换；`log` / `global-log` / `show` 共用 |
-| `MergeEngine` | 静态方法族 | 祖先集合、分割点 BFS、八条文件规则的决策表、冲突文本构造 |
-| `DiffEngine` | 静态方法族（Bonus） | 整行 LCS、hunk 分组与格式化 |
+1. **无参数 / 非法命令名**：
+   - 无参数 → `Please enter a command.`
+   - 命令名不匹配任何分支 → `No command with that name exists.`
+2. **通用前置检查**（除 `init` 外）：
+   - `checkCWD()`：当前目录下没有 `.gitlite` 目录时退出 `Not in an initialized Gitlite directory.`
+   - `checkArgsNum()`：参数个数不对时退出 `Incorrect operands.`
+   - `checkSimpleName()`：分支名、标签名、远程名须满足 `[A-Za-z0-9][A-Za-z0-9._-]*`
+   - `checkWorkFilename()`：工作文件名不得为空，不得含 `/` 或 `\`
+3. **构造 `SomeObj bloop` 并调用对应方法**。`SomeObj` 本身无状态，只是命令门面。
 
-### 1.3 失败路径的表示方式
+这种“先全部检查、再执行命令”的结构，保证了错误发生时**工作目录和 `.gitlite` 都还没被修改**，符合规范里“不得更改任何其他内容”的要求。
 
-骨架的 `main.cpp` 用 `Utils::exitWithMessage`（打印 + `exit(0)`）处理通用错误，命令内部失败也沿用同一条路径，
-好处是与规范「打印错误消息并退出，不得更改任何其他内容」语义直接对应，没有析构与栈展开的不确定性。
-代价是深层函数无法「返回错误给上层继续处理」，因此所有会写工作目录或引用的命令都必须遵守
-**先做完全部检查、再开始全部写入**的两段式结构：检查阶段只读，一旦发现失败即调用 `exitWithMessage`，
-此时尚未发生任何写入，「不得修改工作目录」自然成立。`GitliteException` 保留给这种「多层调用深处需要提前中止」
-的场合，由 `SomeObj` 在最外层捕获后再打印退出。
+### 1.3 各类职责与状态变量
+
+| 类            | 状态变量                                                                                    | 职责                                                                   |
+| ------------ | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `SomeObj`    | 无                                                                                       | 20 个命令的实现入口                                                          |
+| `Utils`      | 无                                                                                       | 纯工具函数：SHA-1、文件读写、目录遍历、路径拼接、打印退出、路径判断                                 |
+| `Repository` | 无                                                                                       | `getGitliteDir()` 返回 `.gitlite`                                      |
+| `ObjStore`   | 无                                                                                       | 把对象按 `objects/<前两位>/<后38位>` 落盘；`Store` 幂等，`Read` 去掉 `type len\0` 信头  |
+| `Refs`       | 无                                                                                       | 读写 `HEAD`、`refs/heads/*`、`refs/tags/*`；这些文件都是单行 40 位 id              |
+| `Index`      | `static std::map<std::string,std::string> added`；`static std::set<std::string> removed` | 暂存区；负责 `Load` / `Save` / `Clear`                                     |
+| `Commit`     | 无                                                                                       | 只有 `GetSnapshot(payload)`，把 commit 载荷里的 `file:` 行解析成 `文件名 → blob id` |
+| `Ignore`     | 无                                                                                       | 每次调用都重新读取 `.gitliteignore`                                           |
+
+**整个项目里真正的“全局状态”只有 `Index::added` 和 `Index::removed` 这两个静态变量**。每条命令以独立进程运行，因此它们在命令开始时被 `Index::Load()` 从磁盘读入，命令结束时由 `Index::Save()` 写回磁盘。
 
 ---
 
-## 2. 类的工作原理与边界情况
+## 2. 核心类与命令实现原理
 
-### 2.1 状态模型：跟踪是什么意思
+### 2.1 状态模型：tracked / staged / worktree 到底是什么
 
-「文件被跟踪」在本项目中就是一个查表动作：**当前提交的快照里含有该文件名**。
-任意一个文件名在三个互相独立的位置上可能有也可能没有，`status` 的五个段落与多条错误消息
-都只是这三个位置的组合判断，因此把它固化成显式谓词（`trackedByHead` / `stagedAsAdded` / `stagedAsRemoved` /
-`existsInWorktree` / `sameAsHead`），而不是在各命令里散落重复的比较代码。
+在本项目里，一个文件名的状态由三个独立位置共同决定：
 
-| 提交跟踪 | 暂存区 | 工作目录 | 归属 |
+1. **当前提交（HEAD）的快照**：`Commit::GetSnapshot(ObjStore::Read(curid))`
+2. **暂存区**：`Index::added` / `Index::removed`
+3. **工作目录**：`Utils::plainFilenamesIn(".")` + `Utils::isFile(name)` + `Utils::readContentsAsString(name)`
+
+所谓 **“文件被跟踪”**，就是**当前提交快照里存在这个文件名**。
+
+| HEAD 快照 | 暂存区 | 工作目录 | `status` 里的表现 |
 |---|---|---|---|
-| 有 | — | 有，与提交内容相同 | 不出现 |
-| 有 | — | 有，内容不同 | Modifications `(modified)` |
-| 有 | — | 无 | Modifications `(deleted)` |
-| 有 | `D` | 无 | Removed Files |
-| 有 | `A` | 有，与暂存版本不同 | Staged Files **和** Modifications `(modified)` |
-| 有 | `A` | 无 | Staged Files **和** Modifications `(deleted)` |
-| 无 | `A` | 有 | Staged Files |
-| 无 | — | 有 | Untracked Files（匹配 ignore 时隐藏） |
-| 有 | `D` | 有（用户重建同名文件） | Removed Files **和** Untracked Files，**匹配 ignore 也不得隐藏** |
+| 有 | — | 有，且内容与 HEAD 相同 | 不出现 |
+| 有 | — | 有，内容不同 | `Modifications Not Staged For Commit (modified)` |
+| 有 | — | 无 | `Modifications Not Staged For Commit (deleted)` |
+| 有 | `D` | 无 | `Removed Files` |
+| 有 | `A` | 有，内容与暂存不同 | `Staged Files` + `Modifications (modified)` |
+| 有 | `A` | 无 | `Staged Files` + `Modifications (deleted)` |
+| 无 | `A` | 有 | `Staged Files` |
+| 无 | — | 有 | `Untracked Files`（被 ignore 则隐藏） |
+| 有 | `D` | 有（用户重建同名文件） | `Removed Files` + `Untracked Files`，**此时 ignore 也不隐藏** |
 
-最后一行常被认为反直觉，其实不然：`rm` 只打待删除标记，当前提交**仍**跟踪该名字，
-所以工作目录里重新出现的文件确实是个未跟踪文件，而 ignore 规则只用于隐藏未跟踪文件。
+最后一行看似奇怪，其实符合定义：`rm` 只是打删除标记，HEAD 仍然跟踪这个“名字”；工作目录里重新出现的同名文件确实是未跟踪文件，而 ignore 规则只用于隐藏未跟踪文件。
 
-不变量：同一文件名在 `index` 中至多一条记录，`A` 与 `D` 互斥
-（`add` 内容等于提交版本时两条全清；否则清 `D` 写 `A`）。
+### 2.2 `SomeObj.cpp` 里的公共辅助函数
 
-### 2.2 命令 × 状态矩阵
 
-约定：`R` 读取，`W` 写入，`—` 不涉及，加粗项是规范明文禁止的行为。
+#### `WholeCommit(revision)`
 
-| 命令 | 工作目录 | 暂存区 | objects | refs / HEAD |
-|---|---|---|---|---|
-| `init` | — | 建空 | W 初始提交 | W `HEAD` + `refs/heads/master` |
-| `add f` | R `f` | W `f` | W blob | R（需与当前提交比较） |
-| `commit m` | **禁止写；快照内容一律取自暂存区，不得取自工作目录** | 应用后清空 | W 新提交 | W 当前分支头 |
-| `rm f` | W（跟踪时删除该文件） | W | — | R |
-| `log` / `global-log` / `status` | R | R | R | R |
-| `tag`（列出） | — | — | R | R |
-| `tag t [rev]` | — | — | R | W `refs/tags/t`；**分支头/HEAD/暂存区/工作目录全不动** |
-| `branch b` | — | — | R | W `refs/heads/b`（不切分支） |
-| `rm-branch b` | — | — | **禁止删对象** | W（删 `refs/heads/b`） |
-| `checkout -- f` / `checkout rev -- f` | W `f` | **不动** | R | R |
-| `checkout b` | W（覆盖 + 删除） | W 清空 | R | W `HEAD`；**分支头本身不移动** |
-| `reset rev` | W（覆盖 + 删除） | W 清空 | R | W 当前分支头；**`HEAD` 不动（不切分支）** |
-| `merge b` | 仅 W 本次判定要改的路径 | W（合并结果自动暂存） | W 合并提交 | W 当前分支头（快进时前移） |
-| `add-remote r p` | — | — | — | W `remotes/r`；**不检查路径是否存在** |
-| `rm-remote r` | — | — | — | W（删 `remotes/r`） |
-| `push r b` | 本地一律不动 | 不动 | 读本地全部，写远程 objects | 写远程 `refs/heads/b`；**不更新远程 HEAD/工作目录，也不更新本地 `refs/remotes/r/b`** |
-| `fetch r b` | **不动** | **不动** | 写本地 objects | W `refs/remotes/r/b`；**不切分支** |
-| `pull r b` | 同 `fetch` 后接 `merge` | 同 `merge` | 同 `merge` | 同 `fetch` + `merge` |
+把revision 解析成 40 位 commit id：
 
-矩阵里三处加粗是最容易被「顺手复用代码」写错的：`commit` 若从工作目录取文件内容就违背了「提交的是执行
-`add` 时保存的内容」；按文件检出的两个形式清空暂存区会丢用户的待提交改动；`push` 更新本地远程跟踪分支则会让后续
-`global-log` 与 `pull` 的起点集合与规范不一致。
+1. 若 `revision` 不含 `/` 和 `\`，且 `Refs::ReadTag(revision)` 非空 → 返回该标签指向的 id。
+2. 若 `revision` 长度超过 40，或含非十六进制字符 → 返回空串（表示非法）。
+3. 按 `revision` 的前两位（若不足两位则枚举 16 种可能）扫描 `objects/` 下对应目录。
+4. 对每个候选文件，先读对象信头，只保留类型为 `commit` 的对象；再检查 id 是否以 `revision` 开头；最后取字典序最小的完整 id。
 
-**待验证的空白点**：`rm-remote` 是否应连带删除 `refs/remotes/<r>/`。规范只说「删除与给定远程名关联的信息」，
-真实 Git 不会自动删除远程跟踪分支。暂按「只删 `remotes/r`」实现，等 `Bonus-remote-*` 测试点来判定。
+**边界**：它解析标签和 commit id 缩写，但**不解析分支名**。`reset` 和 `checkout [revision] -- file` 因此只能接受标签或 id。
 
-### 2.3 通用检查顺序（与所给 `main.cpp` 一致）
+#### `ParseCommit(payload, ...)`
 
-1. 无参数 → `Please enter a command.`；命令名不存在 → `No command with that name exists.`（这两步最优先）
-2. `init`：先查操作数个数，再执行它自身的「已存在」检查
-3. 其他已知命令：先 `checkCWD`（是否已初始化）→ 再查操作数数量/格式（含工作文件名不得含 `/` 或 `\`、
-   分支/标签/远程名须匹配 `[A-Za-z0-9][A-Za-z0-9._-]*`）→ 最后执行该命令自身的失败检查
-4. 某命令内部列出多个失败情况时，严格按该命令给出的顺序检查，报告第一个命中的
-5. 所有错误消息以句点结尾；除规范要求的内容外不打印任何字符
+解析 commit 载荷：
 
-### 2.4 从测试点反推出来的规范事实
+- 空行之前是元数据行，提取 `timestamp:` 和若干 `parent:`。
+- 空行之后全部属于 message，每行末尾补 `\n`。
+- 返回 parents 向量，**顺序与磁盘上 parent 行的顺序一致**
 
-`testing/samples/` 里的期望输出比正文更早暴露了几处规范没写明的语义，以下四条以测试点为准：
+#### `PrintCommit(id)`
 
-- **`HEAD` 可以指向远程跟踪分支。** `Bonus-remote-04` 中 `checkout R1/feature` 成功，随后 `status` 输出
-  `*R1/feature`，说明当前分支名允许含 `/`，`checkout [branchname]` 的解析范围必须包含 `refs/remotes/`，
-  且不因名字含 `/` 而报 `Incorrect operands.`（`main.cpp` 对该形式确实未调用 `checkSimpleName`）。
-- **`status` 的 Branches 段把远程跟踪分支与本地分支混在同一列表里排序。** 同例中列出
-  `*R1/feature`、`R1/master`、`master`，正是去掉星号后的纯字典序（大写字母 ASCII 小于小写）。
-- **`push` 既不更新远程仓库的当前分支与工作目录，也不在本地新建远程跟踪分支。**
-  `Bonus-remote-01` 里 `push R1 topic` 静默成功后，`status` 的分支列表仍只有 `R1/master` 与 `master`，
-  没有 `R1/topic`，可见远程分支名的映射不回填本地 `refs/remotes/`。
-- **`pull` 的 fetch 副作用先于 merge 的失败检查。** `Bonus-remote-03` 中带着已暂存文件执行 `pull R1 master`
-  报 `You have uncommitted changes.`，但其后的 `status` 已列出 `R1/master`，说明 fetch 已完整落盘后才开始 merge 检查，
-  因此不能把 pull 实现成「先校验再一次性执行」的合并流程。
+打印一条日志：
 
-另外 `Bonus-remote-01` 的 `global-log` 期望顺序提示：测试里相邻命令通常在同一秒内完成，提交时间戳相同，
-此时顺序完全由**完整 id 的字典序**决定。阶段 4 实现排序时不能只按时间排，也不要用不稳定的比较器。
+```text
+===
+commit <id>
+Merge: <父1前7位> <父2前7位>   # 仅合并提交输出
+Date: <本地时区格式>
+<message>
+```
 
-`rm-remote` 是否连带删除 `refs/remotes/<remote>/` 仍无测试点可判别：`Bonus-remote-04` 删除后重新添加并 fetch，
-但结尾没有再列出分支。按真实 Git 语义选择不删，并在该处留注释标明这是未经测试覆盖的取舍。
+#### `CoverFile(revision, filename)`
 
-### 2.5 以下要点随各阶段实现补写
+用于 `checkout -- file` 和 `checkout rev -- file`：
 
-- `add` 的「与当前提交相同则清除全部暂存状态」优先规则 → 阶段 3
-- `commit` 的空消息优先于无变更 → 阶段 3
-- `.gitliteignore` 的「最后一条匹配规则生效」与逐字符通配/转义算法 → 阶段 3
-- `log` 第一父遍历 vs `global-log` 全父遍历 + 去重 + 双键排序 → 阶段 4
-- revision 解析的标签优先与前缀字典序最小 → 阶段 2 已定，阶段 4 验证
-- `checkout` 三形态与 `reset` 的公共「检出快照」函数及其返回的受影响路径集合 → 阶段 6
-- `merge` 分割点的祖先集合 + 按父引用存储顺序入队的 BFS、八条规则的等价类划分、
-  冲突块的换行构造规则 → 阶段 7
-- Bonus 路线的 LCS 平局规则与 hunk 合并细节 → 阶段 9
-## 3. 持久化实现
+1. `WholeCommit(revision)` 解析出 commit id。
+2. 从该 commit 快照里取 `filename` 对应的 blob id。
+3. 把 blob 内容写回 `filename`。
+
+#### `CheckUntracked(cursnap, tarsnap)`
+
+在切换分支、reset、merge 前检查“是否有未跟踪文件挡路”：
+
+- 遍历 `tarsnap` 里的每个文件名。
+- 若该名已存在于 `cursnap` 或 `Index::added` → 跳过（不是未跟踪）。
+- 若该文件在工作目录不存在 → 跳过。
+- 若该文件被 ignore → 跳过。
+- 否则说明有一个未跟踪文件会被覆盖，返回 `false`。
+
+#### `TransSnapshot(cursnap, tarsnap)`
+
+把当前工作目录从 `cursnap` 切换到 `tarsnap`：
+
+1. 对 `tarsnap` 里的每个文件，把对应 blob 内容写回工作目录。
+2. 对 `cursnap` 里有、但 `tarsnap` 里没有的文件，若工作目录仍存在，则 `Utils::restrictedDelete` 删除。
+
+**注意**：调用前先调 `CheckUntracked`。
+
+### 2.3 Subtask 1：`init` / `add` / `commit` / `rm`
+
+#### `init`
+
+- 若 `.gitlite` 已存在 → `A Gitlite version-control system already exists...`
+- 创建 `.gitlite/objects` 和 `.gitlite/refs/heads`。
+- 构造初始提交载荷：
+  ```text
+  type: commit
+  timestamp: 0
+
+  initial commit
+  ```
+  时间戳固定为 0、快照为空，因此所有仓库的初始提交 id 都相同。
+- `ObjStore::Store("commit", payload)` 写入对象。
+- `Refs::WriteBranch("master", id)` 和 `Refs::WriteHead("master")`。
+- 清空并保存 index。
+
+#### `add`
+
+- 若文件不存在 → `File does not exist.`
+- 读文件内容，存为 blob，得到 blob id。
+- 加载 index。
+- 若文件被 ignore，且 HEAD 不跟踪、之前也未暂存 → **静默返回**，什么也不做。
+- 若文件内容恰好等于 HEAD 快照中的 blob id → 从 `added` 和 `removed` 中同时删除该文件名（相当于取消暂存），保存 index。
+- 否则写入 `Index::added[filename] = blobid`，从 `removed` 中删除，保存 index。
+
+**边界**：ignore 规则只在“文件未被跟踪且未暂存”时生效；如果文件已经被跟踪，用户可以正常 `add` 它的修改。
+
+#### `commit`
+
+- 空消息 → `Please enter a commit message.`（优先级高于“无变更”）。
+- 加载 index；若 `added` 和 `removed` 都空 → `No changes added to the commit.`
+- 以 HEAD 快照为基础，叠加 `added`、删除 `removed`，得到新快照。
+- 构造 commit 载荷：
+  ```text
+  type: commit
+  timestamp: <当前 Unix 秒>
+  parent: <HEAD 提交 id>
+  file: <blobid> <name>
+  ...
+
+  <message>
+  ```
+- 推进当前分支头到新 commit id，清空并保存 index。
+
+**关键**：`commit` 的快照**只来自暂存区**，绝不从工作目录直接读取。
+
+#### `rm`
+
+- 若文件被 HEAD 跟踪：
+  - 从 `added` 中删除，插入 `removed`，保存 index。
+  - 若工作目录中存在该文件，用 `restrictedDelete` 删除。
+- 若文件不被跟踪，但已被暂存（在 `added` 或 `removed` 中）：
+  - 从 `added` / `removed` 中删除，保存 index。
+- 否则 → `No reason to remove the file.`
+
+### 2.4 Subtask 2：`log` / `global-log` / `tag`
+
+#### `log`
+
+从 `HEAD` 指向的 commit 开始，沿**第一个 parent** 向后遍历，直到没有 parent。每个 commit 调用 `PrintCommit`。
+
+#### `global-log`
+
+- 收集起点：所有本地分支头（`refs/heads/*`）和所有标签指向的 commit。
+- 用 DFS + `vis` 集合遍历全部可达 commit，记录每个 commit 的时间戳。
+- 按 **时间戳降序、时间相同则 id 字典序升序** 排序，逐个打印。
+
+**边界**：它不从远程跟踪分支（`refs/remotes/`）出发，因为当前 Basic/Comp 测试不涉及远程。
+
+#### `tag` / `listTags`
+
+- 列出时：读取 `refs/tags/` 下所有文件名（`Utils::plainFilenamesIn` 已按字典序返回），每行输出 `tag id`。
+- 创建标签：
+  - 无 revision 参数 → 指向当前 HEAD commit。
+  - 有 revision 参数 → 通过 `WholeCommit` 解析。
+  - 若标签已存在 → `A tag with that name already exists.`
+  - 若 revision 解析失败 → `No commit with that id exists.`
+
+### 2.5 Subtask 3：`status` / `branch` / `rm-branch`
+
+#### `status`
+
+输出分为五段：
+
+1. **Branches**：列出 `refs/heads/` 下的本地分支，当前分支前加 `*`。
+2. **Staged Files**：打印 `Index::added` 的键（按 `std::map` 自动字典序）。
+3. **Removed Files**：打印 `Index::removed`（按 `std::set` 自动字典序）。
+4. **Modifications Not Staged For Commit**：
+   - 对 HEAD 快照中每个文件，若未被暂存：
+     - 工作目录不存在 → `deleted`
+     - 工作目录内容与 HEAD blob 不同 → `modified`
+   - 对 `Index::added` 中每个文件：
+     - 工作目录不存在 → `deleted`
+     - 工作目录内容与暂存 blob 不同 → `modified`
+5. **Untracked Files**：遍历工作目录普通文件：
+   - 跳过已暂存添加的文件。
+   - 若文件被 HEAD 跟踪且同时被暂存删除 → 打印（这是“删除后重建”的特殊情况）。
+   - 跳过被 HEAD 跟踪的文件。
+   - 跳过被 ignore 的文件。
+   - 其余打印。
+
+#### `branch`
+
+- 若分支已存在 → `A branch with that name already exists.`
+- 否则以当前 HEAD commit id 创建新分支引用，**不切换 HEAD**。
+
+#### `rmBranch`
+
+- 若分支不存在 → `A branch with that name does not exist.`
+- 若是当前分支 → `Cannot remove the current branch.`
+- 否则直接用 `std::remove` 删除 `refs/heads/<name>` 文件，**不删除任何对象**。
+
+### 2.6 Subtask 4：`checkout` / `reset`
+
+#### `checkoutBranch(branchname)`
+
+- 分支不存在 → `No such branch exists.`
+- 是当前分支 → `No need to checkout the current branch.`
+- `CheckUntracked(cursnap, tarsnap)` 检查未跟踪文件。
+- `TransSnapshot` 切换工作目录。
+- `Refs::WriteHead(branchname)` 切换 HEAD。
+- 清空暂存区。
+
+#### `checkoutFile(filename)` / `checkoutFileInCommit(revision, filename)`
+
+这两个命令**不修改暂存区**，只调用 `CoverFile` 用指定 commit（或 HEAD）中的 blob 覆盖工作文件。
+
+#### `reset(revision)`
+
+- `WholeCommit` 解析 revision；失败 → `No commit with that id exists.`
+- `CheckUntracked` + `TransSnapshot` 切换工作目录。
+- `Refs::WriteBranch(HEAD, id)` 移动当前分支头，**HEAD 本身不变**。
+- 清空暂存区。
+
+### 2.7 Subtask 5：`merge`
+
+#### 步骤 1：前置检查
+
+1. 若暂存区非空 → `You have uncommitted changes.`
+2. 若给定分支就是当前分支 → `Cannot merge a branch with itself.`
+3. 若给定分支不存在 → `A branch with that name does not exist.`
+
+#### 步骤 2：找分割点
+
+```cpp
+std::set<std::string> curanc = GetCurAncestors(curid);
+std::string splitid = FindSplitPoint(curid, givenid);
+```
+
+- `GetCurAncestors(curid)`：从当前分支头出发，沿所有 parent 递归收集祖先集合（DFS，顺序不重要）。
+- `FindSplitPoint`：从给定分支头出发做 **BFS**（保证找到“最近”公共祖先），第一个落在 `curanc` 里的 commit 就是分割点。
+
+#### 步骤 3：两种平凡情况
+
+- **给定分支是祖先**：`splitid == givenid` → 打印 `Given branch is an ancestor of the current branch.` 并返回。
+- **当前分支是祖先（快进）**：`splitid == curid` → 直接快进：
+  - `CheckUntracked(cursnap, givensnap)`
+  - `TransSnapshot(cursnap, givensnap)`
+  - 把当前分支头移到 `givenid`
+  - 清空暂存区
+  - 打印 `Current branch fast-forwarded.`
+
+#### 步骤 4：普通合并的三方决策
+
+对 `split`、当前、给定三方快照中出现的所有文件名，分别取 blob id `s`、`c`、`g`（若某方没有该文件，则用空串 `""` 表示）：
+
+| 条件 | 决策 | 含义 |
+|---|---|---|
+| `c == s` | 选 `g` | 当前相对分割点没变，采纳给定分支的修改 |
+| `g == s` | 选 `c` | 给定相对分割点没变，保持当前版本 |
+| `c == g` | 选 `c` | 双方都改成同一版本，无冲突 |
+| 其他 | 冲突 | 生成冲突文件 |
+
+冲突文件由 `ConflictFile(curid, givenid)` 生成：
+
+```text
+<<<<<<< HEAD
+<当前文件内容>
+=======
+<给定文件内容>
+>>>>>>>
+```
+
+- 若某一方被删除（id 为空），对应侧内容为空串。
+- 若非空内容末尾不是 `\n`，先补一个 `\n`，确保冲突块结构正确。
+- 该文本作为 blob 存入 `ObjStore`，返回 blob id 作为合并结果。
+
+**重要**：只有决策结果 `m` 非空时才写入 `mergedsnap[name] = m`。若文件在三方合并后应当被删除，则直接不插入，而不是插入空串。
+
+#### 步骤 5：未跟踪文件检查（普通合并）
+
+只对 `mergedsnap` 中**新增到当前分支**的文件（即 `cursnap` 里没有的名字）检查：
+
+- 若该文件已存在于工作目录，且未被暂存添加，且未被 ignore → 说明未跟踪文件会被覆盖，退出。
+- 若文件不存在、或已暂存、或被 ignore、或当前分支本来就有这个名字 → 不报错。
+
+#### 步骤 6：写入工作目录
+
+1. 对 `mergedsnap` 中每个文件，若其 blob id 与 `cursnap` 中相同则跳过；否则把 blob 内容写回工作目录。
+2. 对 `cursnap` 中有但 `mergedsnap` 中没有的文件，若工作目录仍存在，则用 `restrictedDelete` 删除。
+
+#### 步骤 7：创建合并提交
+
+- 若存在冲突 → 打印 `Encountered a merge conflict.`
+- 用 `mergecommit(curid, givenid, mergedsnap, "Merged ... into ....")` 创建有两个 parent 的 commit。
+- 把当前分支头移到新 commit id，清空并保存 index。
+
+---
+
+## 3. 持久化设计
 
 ### 3.1 核心思想
 
-Gitlite 只有四类持久化数据，全部落在工作目录根下的 `.gitlite/` 里：
+所有状态都保存在工作目录根下的 `.gitlite/` 里，分为四类：
 
-| 数据 | 是什么 | 为什么这样存 |
-|---|---|---|
-| blob | 一个文件的内容，不含文件名 | 内容寻址：内容相同 → id 相同 → 自动去重；改名不改内容不产生新对象 |
-| commit | 时间戳 + 消息 + 父列表 + 「文件名 → blob id」的快照表 | **记录快照而非差异**，所以 `log` 只要沿父链走、`merge` 只要比较三方版本、删掉的文件仍可从历史取回 |
-| ref | 一个只写着一行 40 位 id 的文本文件 | 分支/标签只是指针，所以 `branch` 是 O(1)、`reset` 能找回提交、`rm-branch` 不删对象 |
-| index | 下一次提交的草稿 | 每条命令都是新进程，跨命令状态必须落盘 |
+| 数据     | 是什么                  | 为什么这样存                        |
+| ------ | -------------------- | ----------------------------- |
+| blob   | 文件原始内容               | 内容寻址：内容相同则 id 相同，自动去重         |
+| commit | 时间戳 + 消息 + 父列表 + 快照表 | 记录**快照**，`log`、`merge` 能直接查历史 |
+| ref    | 单行 40 位 id 文本文件      | 分支/标签只是指针，删除分支不会丢对象           |
+| index  | 下一次提交的草稿             | 每条命令独立进程，状态必须落盘               |
 
-本项目的工作文件结构是**扁平**的（只处理根目录普通文件，不递归子目录），因此不需要真实 Git 的 `tree` 对象这一层：
-commit 里直接存一张 `文件名 → blob id` 的表即可，这是与 Git 的主要结构差异之一。
 
 ### 3.2 目录布局
 
 ```text
 .gitlite/
-├── HEAD                            # 一行：当前分支名（本项目不需要 detached HEAD，故不存 commit id）
-├── index                           # 暂存区，可为空文件
+├── HEAD                            # 一行：当前分支名
+├── index                           # 暂存区
 ├── objects/
-│   └── <id 前 2 位>/<id 后 38 位>   # 未压缩的对象载荷；blob 与 commit 混存，靠前两位目录散列
-├── refs/
-│   ├── heads/<branch>              # 本地分支头提交 id（分支名不含 /，故此层永不嵌套）
-│   ├── tags/<tag>                  # 标签目标提交 id（标签名不含 /，同上）
-│   └── remotes/<remote>/<branch>   # 远程跟踪分支，唯一会出现 / 的地方，且只由程序生成
-└── remotes/<remote>                # 一行：远程仓库路径，原样保存（相对路径不做绝对化）
+│   └── <id 前 2 位>/<id 后 38 位>   # blob / commit 对象载荷
+└── refs/
+    ├── heads/<branch>              # 本地分支头
+    └── tags/<tag>                  # 标签目标
 ```
 
-**为什么这个布局不会让文件与目录物理冲突。** 用户可输入的分支名与标签名都受
-`[A-Za-z0-9][A-Za-z0-9._-]*` 约束、不得含 `/`，因此 `refs/heads/` 与 `refs/tags/` 下永远只有平铺文件；
-含 `/` 的 `origin/master` 只存在于 `refs/remotes/origin/` 这个独立子树里，与普通分支 `origin`
-（位于 `refs/heads/origin`）分属不同父目录，不会互相遮挡。
-
-**顶层命名空间仍需代码检查。** `origin` 不能同时是普通分支和远程，这是逻辑规则而非文件系统规则，
-由 `branch` 与 `add-remote` 互查对方命名空间保证（详见 3.6 与各命令实现）。
+**为什么对象要分两层目录？** 仿照Git，减轻objects存太多文件搜索的压力
 
 ### 3.3 对象 id 与序列化格式
 
-对任意对象，令 *载荷* = 其在磁盘上存放的字节，则
+对任意对象，令“载荷”为磁盘上存放的字节，则
 
 ```text
-id = sha1( <type> + " " + <载荷字节数> + "\0" + <载荷> )
-路径 = .gitlite/objects/<id[0..2]>/<id[3..39]>
+id = sha1( type + " " + len(payload) + "\0" + payload )
+路径 = .gitlite/objects/<id[0..1]>/<id[2..39]>
 ```
 
-`type` 取 `blob` 或 `commit`。带上 `type` 与长度前缀有两个作用：
-一是同内容不同长度不会互撞，且 blob 与 commit 的 id 空间天然隔离（一个文件的内容即使
-恰好等于某 commit 的序列化文本也不可能算出同一 id）；
-二是使 blob 的算法与 Git 完全一致——`git hash-object <file>` 可以直接交叉验证我们的 sha1 实现。
+`type` 为 `blob` 或 `commit`。带上 type 和长度前缀有两个作用：
 
-**blob 载荷**：工作文件的原始字节，逐字节保留，**不做任何规范化**（不加末尾换行、不裁剪 `\r`）。
-这是与 `git hash-object` 一致的前提，也是 Bonus `diff` 要求「按原始字节比较、只有 `\n` 算行结束符」能自然成立的基础。
+1. 同内容不同长度不会相撞；blob 和 commit 的 id 空间天然隔离。
 
-**commit 载荷**：行式文本，字段顺序固定，便于人工 `cat` 排错。
+#### blob 载荷
+
+就是工作文件的原始字节，**不做任何规范化**（不添加末尾换行、不裁剪 `\r`）。
+
+#### commit 载荷
+
+行式文本，字段顺序固定：
 
 ```text
 type: commit
@@ -219,70 +412,36 @@ file: <blob id> <文件名>
 <message 原文>
 ```
 
-- 行式而非二进制的取舍：本项目只要求命令行为正确，不要求与 Git 的磁盘格式一致，
-  可读性带来的调试收益远大于紧凑性；体积问题不构成本项目的评测维度。
-- **`file:` 行先写 id、后写文件名**，因为文件名中允许出现空格，把可变长且字符集不受限的字段放在行尾，
-  解析时取前 40 个字符为 id、其后的部分整体作为文件名即可，无需任何转义规则。
-- **`message` 放在空行之后的全部剩余内容**。提交消息可能含换行（用户可用引号传入多行参数），
-  若把 message 当普通字段放在中间，其换行会被误解析成新字段；置于末尾后整段原样保留。
-- `parent:` 出现 0 / 1 / 2 次：初始提交 0 个，普通提交 1 个，合并提交 2 个。
-  **行的先后顺序即父引用顺序**，`log` 的 `Merge:` 行与 `merge` 的广度优先遍历都依赖它，
-  因此存取过程必须严格保序，不得用集合类型承载。
+设计要点：
+
+- `file:` 行先写 id、后写文件名。因为文件名中允许空格，把可变长字段放在行尾后，解析时取前 40 个字符为 id、剩余部分整体作为文件名即可。
+- `message` 放在空行之后的全部剩余内容。提交消息可能含换行，放在末尾不会被误解析成字段。
+- `parent:` 行出现 0 / 1 / 2 次：初始提交 0 个，普通提交 1 个，合并提交 2 个。**行的先后顺序即父引用顺序**，`log` 的 `Merge:` 行与合并提交的两个 parent 都依赖它。
 - `file:` 行按文件名字典序写出，来源于 `std::map` 的迭代序。
-- 载荷末尾补足恰好一个 `\n`，使同一逻辑提交只对应唯一字节序列。
-- 已知限制：文件名本身含换行的文件不在规范讨论范围内，本格式不为其提供转义。
+- 载荷末尾补足恰好一个 `\n`，保证同一逻辑提交只对应唯一字节序列。
 
-**为什么必须用 `std::map` 而不能用 `std::unordered_map`。** 提交 id 由其序列化字节算出，
-而 `unordered_map` 的迭代顺序不保证稳定，同一份快照可能写出不同顺序的 `file:` 行，
-进而使语义完全相同的提交得到不同 id。这会让「同一仓库同一内容」失去可复现性，
-也会直接破坏初始提交跨仓库同 id 这一要求。
-
-### 3.4 各引用与暂存区的格式
+### 3.4 引用与暂存区格式
 
 | 文件 | 内容 |
 |---|---|
-| `HEAD` | 一行，当前分支名，如 `master` |
-| `refs/heads/<b>`、`refs/tags/<t>`、`refs/remotes/<r>/<b>` | 一行，40 位提交 id |
-| `remotes/<r>` | 一行，用户提供的远程路径，原样保存 |
-| `index` | 每行一条，按名字典序写出；`A <blob id> <文件名>` 为待添加，`D <文件名>` 为待删除；空文件表示暂存区为空 |
+| `HEAD` | 一行当前分支名，如 `master` |
+| `refs/heads/<b>` | 一行 40 位 commit id |
+| `refs/tags/<t>` | 一行 40 位 commit id |
+| `index` | 每行一条，按文件名字典序；`A <blob id> <文件名>` 表示待添加，`D <文件名>` 表示待删除 |
 
-`index` 只需这两份状态即可覆盖全部规范要求：`add` 写入 `A`、`rm` 写入 `D`，
-二者可相互抵消（内容与当前提交相同时两条都清除），`commit` 应用后清空。
+`index` 只需这两种状态即可覆盖全部规范要求：`add` 写 `A`、`rm` 写 `D`，二者可相互抵消（内容与 HEAD 相同时两条都清除），`commit` 后清空。
 
-### 3.5 一个完整示例（id 为真实计算值）
+### 3.5 写入与复制规则
 
-`a.txt` 内容为 `This is a wug.\n`（14 个字符加末尾换行，共 15 字节）：
-
-```text
-$ gitlite init
-.gitlite/HEAD                              -> "master\n"
-.gitlite/refs/heads/master                 -> "fc2453b117080a583bd170e86d91549ed59d5402\n"
-.gitlite/objects/fc/2453b117080a583bd170e86d91549ed59d5402
-    载荷: "type: commit\ntimestamp: 0\n\ninitial commit\n"
-
-$ echo "This is a wug." > a.txt
-$ gitlite add a.txt
-.gitlite/objects/86/53052605ddf1d788dbe0499999ecf52fa7ed92   # 载荷 = a.txt 原始字节
-    id 与 `git hash-object a.txt` 一致: 8653052605ddf1d788dbe0499999ecf52fa7ed92
-.gitlite/index -> "A 8653052605ddf1d788dbe0499999ecf52fa7ed92 a.txt\n"
-
-$ gitlite commit "First"
-.gitlite/objects/21/89a396fa4239470561f92e0bbdcd3bfb6831f1
-    载荷: "type: commit\ntimestamp: 1763000000\nparent: fc2453...\nfile: 8653052605... a.txt\n\nFirst\n"
-.gitlite/refs/heads/master                 -> "2189a396fa4239470561f92e0bbdcd3bfb6831f1\n"
-.gitlite/index                             -> 清空
-工作目录 a.txt 未被改动（commit 不得修改 .gitlite 以外的文件）
-```
-
-初始提交的载荷不含任何运行时信息（时间戳固定为 0、快照为空、无父、消息为 `initial commit`），
-因此其 id 在所有仓库中必然相同，满足规范「每个仓库都能追溯到同一初始提交」的要求。
-
-### 3.6 对象写入与复制规则
-
-- 写对象前先判断是否已存在，存在即跳过：**同一 id 必对应同一内容**，幂等写入既避免无谓 IO，
-  也直接满足 `push` / `fetch` 中「不覆盖对方已有对象」的要求。
-- 删除分支与标签只删引用文件，绝不触碰 `objects/`（`rm-branch` 明确不得删除提交与 blob 对象）。
-- 本项目不做 zlib 压缩、不做对象打包（pack），与真实 Git 的 `objects/pack/` 无关，属于有意简化。
+- **幂等写入**：`ObjStore::Store` 先 `Has(id)` 检查，已存在则跳过。同一 id 必对应同一内容，因此 `push` / `fetch` 中“不覆盖已有对象”自然成立。
+- **删除只删引用**：`rm-branch` 只删除 `refs/heads/` 下的文件，绝不碰 `objects/`。
 
 ---
 
+## 4. 实现上的关键取舍
+
+1. **进程模型**：每条命令是一个独立进程，所以所有跨命令状态必须显式落盘。`Index` 的静态变量在命令启动时 `Load`、结束时 `Save`。
+2. **快照用 `std::map`**：保证 commit 载荷中 `file:` 行的稳定顺序，从而保证 id 可复现。
+3. **错误优先**：所有命令都先完成全部只读检查，再开始写入；失败时工作目录保持原样。
+4. **merge 的 BFS 分割点**：确保找到“最近”公共祖先，而不是任意公共祖先。
+5. **merge 冲突块**：非空侧末尾强制补 `\n`，空侧直接为空，避免 `>>>>>>>` 前多出一个空行或少一个换行。
