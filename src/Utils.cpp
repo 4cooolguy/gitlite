@@ -3,7 +3,7 @@
 #include <iostream>
 #include <sys/stat.h>
 #include <cstring>
-
+//让ai给我翻译了一下
 /** 通用工具函数集合（课程提供，只改了注释，代码不变）。
  *
  * 需要"算哈希 / 读写文件 / 判断文件是否存在 / 建目录 / 列目录 /
@@ -20,7 +20,7 @@ namespace SHA1 {
         D = 0x10325476;
         E = 0xC3D2E1F0;
     }
-    
+
     // 补位（padding）：末尾先放一个 0x80 字节，再补 0 直到长度是 64 的倍数，
     // 最后 8 个字节写入原始消息的比特数（大端序）。
     std::string SHA::padding(std::string message) {
@@ -36,35 +36,35 @@ namespace SHA1 {
         }
         return newMessage;
     }
-    
+
     // 把一个 char 当成"无符号字节"转成 32 位字（先转 uint8_t，防止负数符号扩展）。
     SHA::WORD SHA::charToWord(char ch) {
         return (BYTE)ch;
     }
-    
+
     // 循环左移 n 位（名字叫左移，实际是 rotate left：移出的高位补回低位）。
     SHA::WORD SHA::shiftLeft(WORD x, int n) {
         return (x >> (32 - n)) | (x << n);
     }
-    
+
     // 从当前 64 字节块读出前 16 个字（大端），再扩展出第 16~79 个字。
     void SHA::getWord(std::string& message, int index) {
         for(int i = 0; i < 16; i++) {
-            Word[i] = (charToWord(message[index + 4*i]) << 24) + 
-                     (charToWord(message[index + 4*i + 1]) << 16) + 
-                     (charToWord(message[index + 4*i + 2]) << 8) + 
+            Word[i] = (charToWord(message[index + 4*i]) << 24) +
+                     (charToWord(message[index + 4*i + 1]) << 16) +
+                     (charToWord(message[index + 4*i + 2]) << 8) +
                      charToWord(message[index + 4*i + 3]);
         }
         for(int i = 16; i < 80; i++) {
             Word[i] = shiftLeft(Word[i-3] ^ Word[i-8] ^ Word[i-14] ^ Word[i-16], 1);
         }
     }
-    
+
     // 构造：先给 80 个扩展字分配空间，并重置寄存器。
     SHA::SHA() : Word(80) {
         reset();
     }
-    
+
     // 第 t 轮使用的常量 K（共 80 轮，每 20 轮换一个常量）。
     SHA::WORD SHA::kt(int t) {
         if (t < 20)
@@ -76,7 +76,7 @@ namespace SHA1 {
         else
             return 0xca62c1d6;
     }
-    
+
     // 第 t 轮使用的逻辑函数 f（共 80 轮，每 20 轮换一个公式）。
     SHA::WORD SHA::ft(int t, WORD B, WORD C, WORD D) {
         if (t < 20)
@@ -88,7 +88,7 @@ namespace SHA1 {
         else
             return B ^ C ^ D;
     }
-    
+
     // 主流程：补位 → 每 64 字节做 80 轮压缩 → 把 A~E 拼成 40 位小写十六进制。
     std::string SHA::sha(std::string message) {
         reset();
@@ -120,20 +120,20 @@ namespace SHA1 {
         ss << std::setw(8) << std::setfill('0') << E;
         return ss.str();
     }
-    
+
     // 全局唯一的 SHA 实例；sha() 开头会 reset，所以可以反复调用。
     SHA sha;
-    
+
     // 对单个字符串求 SHA-1。
     std::string sha1(std::string message) {
         return sha.sha(message);
     }
-    
+
     // 两段先拼接再求 SHA-1（std::string 拼接是二进制安全的，'\0' 会保留）。
     std::string sha1(std::string s1, std::string s2) {
         return sha1(s1 + s2);
     }
-    
+
     // 四段先拼接再求 SHA-1。
     std::string sha1(std::string s1, std::string s2, std::string s3, std::string s4) {
         return sha1(s1 + s2 + s3 + s4);
@@ -154,7 +154,7 @@ std::string Utils::sha1(const std::string& s1, const std::string& s2) {
 }
 
 /** 返回 s1+s2+s3+s4 拼接后的 SHA-1。 */
-std::string Utils::sha1(const std::string& s1, const std::string& s2, 
+std::string Utils::sha1(const std::string& s1, const std::string& s2,
                        const std::string& s3, const std::string& s4) {
     return SHA1::sha1(s1, s2, s3, s4);
 }
@@ -180,14 +180,14 @@ bool Utils::restrictedDelete(const std::string& filepath) {
     if (!isDirectory(gitliteDir)) {
         throw std::invalid_argument("not .gitlite working directory");
     }
-    
+
     if (isFile(filepath)) {
         return remove(filepath.c_str()) == 0;
     }
     return false;
 }
 
- /* ===== 读写文件内容 ===== */
+/* ===== 读写文件内容 ===== */
 
 /** 把 filepath 的全部内容读成字节数组（二进制方式，不做换行转换）。
  *  不是普通文件或打不开时抛异常。 */
@@ -195,19 +195,19 @@ std::vector<unsigned char> Utils::readContents(const std::string& filepath) {
     if (!isFile(filepath)) {
         throw std::invalid_argument("must be a normal file");
     }
-    
+
     std::ifstream file(filepath, std::ios::binary);
     if (!file.is_open()) {
         throw std::invalid_argument("cannot open file");
     }
-    
+
     file.seekg(0, std::ios::end);
     size_t size = file.tellg();
     file.seekg(0, std::ios::beg);
-    
+
     std::vector<unsigned char> contents(size);
     file.read(reinterpret_cast<char*>(contents.data()), size);
-    
+
     return contents;
 }
 
@@ -227,12 +227,12 @@ void Utils::writeContents(const std::string& filepath, const std::string& conten
         std::string parentDir = filepath.substr(0, pos);
         createDirectories(parentDir);
     }
-    
+
     std::ofstream file(filepath, std::ios::binary);
     if (!file.is_open()) {
         throw std::invalid_argument("cannot create file");
     }
-    
+
     file.write(content.c_str(), content.size());
 }
 
@@ -244,12 +244,12 @@ void Utils::writeContents(const std::string& filepath, const std::vector<unsigne
         std::string parentDir = filepath.substr(0, pos);
         createDirectories(parentDir);
     }
-    
+
     std::ofstream file(filepath, std::ios::binary);
     if (!file.is_open()) {
         throw std::invalid_argument("cannot create file");
     }
-    
+
     file.write(reinterpret_cast<const char*>(content.data()), content.size());
 }
 
@@ -257,19 +257,19 @@ void Utils::writeContents(const std::string& filepath, const std::vector<unsigne
  *  并按字典序排好。目录不存在或打不开时返回空列表（不抛异常）。 */
 std::vector<std::string> Utils::plainFilenamesIn(const std::string& dirPath) {
     std::vector<std::string> files;
-    
+
     DIR* dir = opendir(dirPath.c_str());
     if (dir == nullptr) {
         return files;
     }
-    
+
     struct dirent* entry;
     while ((entry = readdir(dir)) != nullptr) {
         if (entry->d_type == DT_REG) { // 只收普通文件
             files.push_back(std::string(entry->d_name));
         }
     }
-    
+
     closedir(dir);
     std::sort(files.begin(), files.end());
     return files;
@@ -282,7 +282,7 @@ std::vector<std::string> Utils::plainFilenamesIn(const std::string& dirPath) {
 std::string Utils::join(const std::string& first, const std::string& second) {
     if (first.empty()) return second;
     if (second.empty()) return first;
-    
+
     if (first.back() == '/' || first.back() == '\\') {
         return first + second;
     }
@@ -339,7 +339,7 @@ bool Utils::isDirectory(const std::string& path) {
 bool Utils::createDirectories(const std::string& path) {
     if (path.empty()) return true;
     if (isDirectory(path)) return true;
-    
+
     size_t pos = path.find_last_of("/\\");
     if (pos != std::string::npos) {
         std::string parent = path.substr(0, pos);
@@ -347,6 +347,6 @@ bool Utils::createDirectories(const std::string& path) {
             return false;
         }
     }
-    
+
     return mkdir(path.c_str(), 0755) == 0 || isDirectory(path);
 }

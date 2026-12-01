@@ -44,7 +44,7 @@ public:
     // SHA-1 hash functions
     static std::string sha1(const std::string& s1);
     static std::string sha1(const std::string& s1, const std::string& s2);
-    static std::string sha1(const std::string& s1, const std::string& s2, 
+    static std::string sha1(const std::string& s1, const std::string& s2,
                           const std::string& s3, const std::string& s4);
     static std::string sha1(const std::vector<unsigned char>& data);
 

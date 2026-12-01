@@ -14,7 +14,7 @@ static bool Match(const std::string& rule, const std::string& filename) {
             return false;
         } else if (c == '\\' && i < rule.size() - 1) { // 转义转一波
             if (filename[j] != rule[i + 1]) return false;
-            i += 2; 
+            i += 2;
             j++;
         } else if (c == '?') {
             i++;

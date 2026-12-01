@@ -1,9 +1,9 @@
 #include "../include/SomeObj.h"
-#include "../include/Utils.h" 
+#include "../include/Utils.h"
 #include "../include/Repository.h"
-#include "../include/ObjStore.h"   
-#include "../include/Index.h"  
-#include "../include/Refs.h" 
+#include "../include/ObjStore.h"
+#include "../include/Index.h"
+#include "../include/Refs.h"
 #include "../include/Commit.h"
 #include "../include/Ignore.h"
 #include<ctime>
@@ -12,7 +12,7 @@
 #include<queue>
 
 SomeObj::SomeObj() {}
-//通过revision，找到它所指代的完整idid
+//把revision变成完整的id
 static std::string WholeCommit(const std::string& revision) {
     if (revision.empty()) return std::string();
     if ((revision.find('/') == std::string::npos) && (revision.find('\\') == std::string::npos) && !Refs::ReadTag(revision).empty()) return Refs::ReadTag(revision);
@@ -69,7 +69,7 @@ static std::vector<std::string> PrintCommit(const std::string& id) {
     std::string timestamp, message;
     std::vector<std::string> parents;
     ParseCommit(ObjStore::Read(id), timestamp, parents, message);
- 
+
     std::cout << "===" << '\n';
     std::cout << "commit " << id << '\n';
     if (parents.size() == 2) {
@@ -121,7 +121,7 @@ static void TransSnapshot(const std::map<std::string, std::string>& cursnap, con
         }
     }
 }
-//找到所有当前分支的祖先
+//找到所有当前分支的祖先,并保存其id
 static std::set<std::string> GetCurAncestors(const std::string& curid) {
     std::set<std::string> ancestors;
     std::vector<std::string> ids;
@@ -138,12 +138,29 @@ static std::set<std::string> GetCurAncestors(const std::string& curid) {
     }
     return ancestors;
 }
+//找出远程分支的全部祖先，提交内容直接去远程仓库里读
+static std::set<std::string> GetRemoteAncestors(const std::string& remotepath, const std::string& remoteid) {
+    std::set<std::string> ancestors;
+    std::vector<std::string> ids;
+    ids.push_back(remoteid);
+    while(!ids.empty()) {
+        std::string id = ids.back();
+        ids.pop_back();
+        if (ancestors.count(id)) continue;
+        ancestors.insert(id);
+        std::string timestamp, message;
+        std::vector<std::string> parents;
+        ParseCommit(ObjStore::ReadRemote(remotepath, id), timestamp, parents, message);
+        for (const auto& p : parents) ids.push_back(p);
+    }
+    return ancestors;
+}
 //找到当前分支和目标分支的分割点，返回分割点的id
 static std::string FindSplitPoint(const std::string& curid,const std::string& givenid) {
     std::set<std::string> curanc = GetCurAncestors(curid);
     std::queue<std::string> ids;
     std::set<std::string> vis;
-    ids.push(givenid); 
+    ids.push(givenid);
     while (!ids.empty()) {
         std::string id = ids.front();
         ids.pop();
@@ -158,6 +175,7 @@ static std::string FindSplitPoint(const std::string& curid,const std::string& gi
     return std::string();
 }
 
+//把当前和给定两版内容拼成冲突文件，存成blob并返回id
 static std::string ConflictFile(const std::string& curid,const std::string& givenid) {
     std::string cur = curid.empty() ? "" : ObjStore::Read(curid);
     std::string given = givenid.empty() ? "" : ObjStore::Read(givenid);
@@ -167,7 +185,7 @@ static std::string ConflictFile(const std::string& curid,const std::string& give
     return ObjStore::Store("blob", payload);
 }
 //合并之后要提交一下
-static std::string mergecommit(const std::string& par1, const std::string& par2, 
+static std::string mergecommit(const std::string& par1, const std::string& par2,
     const std::map<std::string, std::string>& snapshot, const std::string& message) {
     std::string payload;
     payload += "type: commit\n";
@@ -181,10 +199,21 @@ static std::string mergecommit(const std::string& par1, const std::string& par2,
     payload += message + '\n';
     return ObjStore::Store("commit", payload);
 }
+
+//把一个文件id从curdir原样复制到givendir，已经有就跳过
+static void copyfile(const std::string& curdir, const std::string& givendir, const std::string& id) {
+    const std::string curpath = curdir + "/objects/" + id.substr(0, 2) + "/" + id.substr(2);
+    const std::string givenpath = givendir + "/objects/" + id.substr(0, 2) + "/" + id.substr(2);
+    if (Utils::isFile(givenpath)) return;
+    Utils::writeContents(givenpath, Utils::readContentsAsString(curpath));
+}
+
+//这个后面偷懒，注释交给AI罢！
+
 // ---------------- Subtask 1：init / add / commit / rm ----------------
 
+//初始化仓库：建目录、写初始提交、让master指向它
 void SomeObj::init() {
-    // TODO: 创建 .gitlite 目录、initial commit 与 master 分支
     if (Utils::exists(Repository::getGitliteDir())) {
         Utils::exitWithMessage("A Gitlite version-control system already exists in the current directory.");
     }
@@ -194,7 +223,7 @@ void SomeObj::init() {
 
     const std::string payload = "type: commit\ntimestamp: 0\n\ninitial commit\n";
     const std::string id = ObjStore::Store("commit", payload);
-    
+
     Refs::WriteBranch("master", id);
     Refs::WriteHead("master");
 
@@ -202,15 +231,15 @@ void SomeObj::init() {
     Index::Save();
 }
 
+//把文件内容存成blob并放进暂存区；和HEAD里一样就取消暂存；被忽略的新文件直接静默跳过
 void SomeObj::add(const std::string& filename) {
-    // TODO: 将文件的当前内容加入暂存区
     if (!Utils::isFile(filename)) {
         Utils::exitWithMessage("File does not exist.");
     }
 
     std::string content = Utils::readContentsAsString(filename);
     std::string id = ObjStore::Store("blob", content);
-    
+
     Index::Load();
     std::string curid = Refs::ReadBranch(Refs::ReadHead());
     if (!curid.empty() && ObjStore::Has(curid)) {
@@ -218,24 +247,24 @@ void SomeObj::add(const std::string& filename) {
         if (Ignore::Isignored(filename) && !snapshot.count(filename)  && !Index::added.count(filename) &&!Index::removed.count(filename)) {
             return ;
         }
-        if (snapshot.count(filename) && id == snapshot[filename]) { 
+        if (snapshot.count(filename) && id == snapshot[filename]) {
             Index::added.erase(filename);
             Index::removed.erase(filename);
             Index::Save();
             return ;
-        } 
+        }
     }
     Index::added[filename] = id;
     Index::removed.erase(filename);
     Index::Save();
 }
 
+//把暂存区叠加到HEAD快照上写成新提交，并推进当前分支
 void SomeObj::commit(const std::string& message) {
-    // TODO: 将暂存区保存为新提交，并推进当前分支
     if (message.empty()) {
         Utils::exitWithMessage("Please enter a commit message.");
     }
-    
+
     Index::Load();
     if (Index::added.empty() && Index::removed.empty()) {
         Utils::exitWithMessage("No changes added to the commit.");
@@ -267,8 +296,8 @@ void SomeObj::commit(const std::string& message) {
     Index::Save();
 }
 
+//跟踪的文件：删工作文件并记D；只暂存过的：撤销暂存；都不是就报错
 void SomeObj::rm(const std::string& filename) {
-    // TODO: 将文件取消暂存，或标记为待删除
     Index::Load();
     std::string curid = Refs::ReadBranch(Refs::ReadHead());
     std::map<std::string, std::string> snapshot;
@@ -296,8 +325,8 @@ void SomeObj::rm(const std::string& filename) {
 
 // ---------------- Subtask 2：log / global-log / tag ----------------
 
+//从HEAD开始沿第一个parent一路打印
 void SomeObj::log() {
-    // TODO: 从当前提交沿第一个父提交打印日志
     std::string id = Refs::ReadBranch(Refs::ReadHead());
 
     while (!id.empty() && ObjStore::Has(id)) {
@@ -306,15 +335,23 @@ void SomeObj::log() {
     }
 }
 
+//收集本地分支、远程跟踪分支和标签，DFS全部可达提交，按时间戳降序、id升序打印
 void SomeObj::globalLog() {
-    // TODO: 从所有本地分支、远程跟踪分支和标签出发，输出全部可达提交并按规范排序
     std::vector<std::string> ids;
     std::map<std::string, long long> when;
-    std::vector<std::string> branchnames, tags;
+    std::vector<std::string> branchnames, remotes, tags;
     branchnames = Utils::plainFilenamesIn(Repository::getGitliteDir() + "/refs/heads");
-    for (auto name : branchnames) {
+    remotes = Utils::plainFilenamesIn(Repository::getGitliteDir() + "/remotes/");
+    for (const auto& name : branchnames) {
         if(!Refs::ReadBranch(name).empty())
         ids.push_back(Refs::ReadBranch(name));
+    }
+    for (const auto& remotename : remotes) {
+        std::vector<std::string> rbranchnames = Utils::plainFilenamesIn(Repository::getGitliteDir() + "/refs/remotes/" + remotename);
+        for (const auto& name : rbranchnames) {
+            if(!Refs::ReadRemoteBranch(remotename, name).empty())
+            ids.push_back(Refs::ReadRemoteBranch(remotename, name));
+        }
     }
     tags = Refs::ListTag();
     for (auto tag : tags) {
@@ -341,25 +378,24 @@ void SomeObj::globalLog() {
     for (auto id : order) PrintCommit(id);
 }
 
+//按字典序列出所有标签和它们指向的id
 void SomeObj::listTags() {
-    // TODO: 按字典序打印所有标签及其目标提交 id
     std::vector<std::string> tags = Refs::ListTag();
     for (auto tag : tags) {
         std::cout << tag << " " <<Refs::ReadTag(tag) << '\n';
     }
 }
-//tag主函数已经帮我判断规范性了，那我就不写了
+//给当前HEAD提交打标签；名字规范性main.cpp已经帮我查过了
 void SomeObj::tag(const std::string& tagname) {
     if (!Refs::ReadTag(tagname).empty()) {
         Utils::exitWithMessage("A tag with that name already exists.");
     }
     std::string id = Refs::ReadBranch(Refs::ReadHead());
     Refs::WriteTag(tagname, id);
-    // TODO: 为当前提交创建轻量标签
 }
 
+//给revision指向的提交打标签；revision先解析成完整id，解析不到就报错
 void SomeObj::tag(const std::string& tagname, const std::string& revision) {
-    // TODO: 为指定提交或标签所指提交创建轻量标签
     if (!Refs::ReadTag(tagname).empty()) {
         Utils::exitWithMessage("A tag with that name already exists.");
     }
@@ -372,16 +408,23 @@ void SomeObj::tag(const std::string& tagname, const std::string& revision) {
 
 // ---------------- Subtask 3：status / branch / rm-branch ----------------
 
+//打印五段：分支、已暂存、已删除、未暂存的修改、未跟踪文件
 void SomeObj::status() {
     Index::Load();
     std::string id = Refs::ReadBranch(Refs::ReadHead());
     std::map<std::string, std::string> snapshot;
-    if (!id.empty() && ObjStore::Has(id)) 
+    if (!id.empty() && ObjStore::Has(id))
         snapshot = Commit::GetSnapshot(ObjStore::Read(id));
-    
+
     std::cout << "=== Branches ===" << '\n';
     std::vector<std::string> branchnames;
     branchnames = Utils::plainFilenamesIn(Repository::getGitliteDir() + "/refs/heads");
+    for (const auto& remote : Utils::plainFilenamesIn(Repository::getGitliteDir() + "/remotes")) {
+        for (const auto& name : Utils::plainFilenamesIn(Repository::getGitliteDir() + "/refs/remotes/" + remote)) {
+            branchnames.push_back(remote + "/" + name);
+        }
+    }
+    std::sort(branchnames.begin(), branchnames.end());
     for (const auto name : branchnames) {
         if(name == Refs::ReadHead()) std::cout << "*";
         std::cout << name << '\n';
@@ -419,7 +462,7 @@ void SomeObj::status() {
         }
     }
     for (const auto& kv : modi) {
-        std::cout << kv.first << " (" << kv.second << ")" << '\n'; 
+        std::cout << kv.first << " (" << kv.second << ")" << '\n';
     }
     std::cout << '\n';
     std::cout << "=== Untracked Files ===" << '\n';
@@ -434,14 +477,15 @@ void SomeObj::status() {
         std::cout << name << '\n';
     }
 }
-//branchname已经帮我判断规范性了，那我不写了
+//以当前HEAD创建新分支；名字规范性main.cpp已经帮我查过了
 void SomeObj::branch(const std::string& name) {
-    if(!Refs::ReadBranch(name).empty()) {
+    if(!Refs::ReadBranch(name).empty() || !Refs::ReadRemote(name).empty()) {
         Utils::exitWithMessage("A branch with that name already exists.");
     }
     Refs::WriteBranch(name, Refs::ReadBranch(Refs::ReadHead()));
 }
 
+//删除分支引用；不存在的不能删，当前分支也不能删
 void SomeObj::rmBranch(const std::string& name) {
     if(Refs::ReadBranch(name).empty()) {
         Utils::exitWithMessage("A branch with that name does not exist.");
@@ -454,11 +498,11 @@ void SomeObj::rmBranch(const std::string& name) {
 
 // ---------------- Subtask 4：checkout / reset ----------------
 
+//切换分支：先查未跟踪文件，整体换工作区，再改HEAD并清空暂存区
 void SomeObj::checkoutBranch(const std::string& branchname) {
-    // TODO: 切换到指定分支
     if (Refs::ReadBranch(branchname).empty()) {
         Utils::exitWithMessage("No such branch exists.");
-    } 
+    }
     if (branchname == Refs::ReadHead()) {
         Utils::exitWithMessage("No need to checkout the current branch.");
     }
@@ -468,26 +512,26 @@ void SomeObj::checkoutBranch(const std::string& branchname) {
     const std::map<std::string, std::string> tarsnap = Commit::GetSnapshot(ObjStore::Read(Refs::ReadBranch(branchname)));
     if (!CheckUntracked(cursnap, tarsnap)) {
         Utils::exitWithMessage("There is an untracked file in the way; delete it, or add and commit it first.");
-    } 
+    }
     TransSnapshot(cursnap, tarsnap);
     Refs::WriteHead(branchname);
     Index::Clear();
     Index::Save();
 }
 
+//用HEAD里的版本覆盖工作区文件，暂存区不动
 void SomeObj::checkoutFile(const std::string& filename) {
-    // TODO: 用当前提交中的版本覆盖工作目录中的文件
     std::string headid = Refs::ReadBranch(Refs::ReadHead());
     CoverFile(headid, filename);
 }
 
+//用指定revision里的版本覆盖工作区文件，暂存区不动
 void SomeObj::checkoutFileInCommit(const std::string& revision, const std::string& filename) {
-    // TODO: 用指定 revision 的版本覆盖工作文件，支持标签与 id 缩写
     CoverFile(revision, filename);
 }
 
+//把当前分支头移到指定提交，工作区整体切过去，HEAD本身不变
 void SomeObj::reset(const std::string& revision) {
-    // TODO: 解析 revision，检出指定提交并移动当前分支头
     const std::string id = WholeCommit(revision);
     if (id.empty()) {
         Utils::exitWithMessage("No commit with that id exists.");
@@ -498,7 +542,7 @@ void SomeObj::reset(const std::string& revision) {
     const std::map<std::string, std::string> tarsnap = Commit::GetSnapshot(ObjStore::Read(id));
     if (!CheckUntracked(cursnap, tarsnap)) {
         Utils::exitWithMessage("There is an untracked file in the way; delete it, or add and commit it first.");
-    } 
+    }
     TransSnapshot(cursnap, tarsnap);
     Refs::WriteBranch(Refs::ReadHead(), id);
     Index::Clear();
@@ -507,12 +551,12 @@ void SomeObj::reset(const std::string& revision) {
 
 // ---------------- Subtask 5：merge ----------------
 
+//把给定分支合并进当前分支：能快进就快进，否则三方合并，冲突就写冲突文件
 void SomeObj::merge(const std::string& branchname) {
-    // TODO: 将指定分支合并到当前分支
     Index::Load();
     if (!Index::added.empty() || !Index::removed.empty()) {
         Utils::exitWithMessage("You have uncommitted changes.");
-    }    
+    }
     const std::string curname = Refs::ReadHead();
     if (curname == branchname) {
         Utils::exitWithMessage("Cannot merge a branch with itself.");
@@ -532,7 +576,7 @@ void SomeObj::merge(const std::string& branchname) {
     if (splitid == curid) {
         if (!CheckUntracked(cursnap, givensnap)) {
             Utils::exitWithMessage("There is an untracked file in the way; delete it, or add and commit it first.");
-        } 
+        }
         TransSnapshot(cursnap, givensnap);
         Refs::WriteBranch(curname, givenid);
         Index::Clear();
@@ -559,10 +603,10 @@ void SomeObj::merge(const std::string& branchname) {
             m = ConflictFile(c, g);
             conflict = true;
         }
-        
+
         if (!m.empty()) mergedsnap[name] = m;
     }
-    
+
     for (const auto& kv : mergedsnap) {
         const std::string name = kv.first;
         if(cursnap.count(name)) continue;
@@ -571,14 +615,14 @@ void SomeObj::merge(const std::string& branchname) {
         if(Ignore::Isignored(name)) continue;
         Utils::exitWithMessage("There is an untracked file in the way; delete it, or add and commit it first.");
     }
-    
+
     for (const auto& kv : mergedsnap) {
         const std::string name = kv.first;
         const std::string id = kv.second;
         if(cursnap.count(name) && cursnap[name] == id) continue;
         Utils::writeContents(name, ObjStore::Read(id));
     }
-    
+
     for (const auto& kv : cursnap) {
         if (!mergedsnap.count(kv.first) && Utils::isFile(kv.first)) Utils::restrictedDelete(kv.first);
     }
@@ -594,44 +638,75 @@ void SomeObj::merge(const std::string& branchname) {
 
 // ---------------- Bonus-1：add-remote / rm-remote / push / fetch / pull ----------------
 
-void SomeObj::addRemote(const std::string&, const std::string&) {
-    // TODO: 保存远程仓库地址
+//登记一个远程仓库；远程名和本地分支名共用一个命名空间
+void SomeObj::addRemote(const std::string& remotename, const std::string& remotepath) {
+    if (!Refs::ReadRemote(remotename).empty() || !Refs::ReadBranch(remotename).empty()) {
+        Utils::exitWithMessage("A remote with that name already exists.");
+    }
+    Refs::WriteRemote(remotename, remotepath);
 }
 
-void SomeObj::rmRemote(const std::string&) {
-    // TODO: 删除远程仓库信息
+//删除远程配置和它的远程跟踪分支
+void SomeObj::rmRemote(const std::string& remotename) {
+    if (Refs::ReadRemote(remotename).empty()) {
+        Utils::exitWithMessage("A remote with that name does not exist.");
+    }
+    Refs::RemoveRemote(remotename);
 }
 
-void SomeObj::push(const std::string&, const std::string&) {
-    // TODO: 将当前分支的提交推送到远程分支
+//把当前分支推到远程分支：先确认能快进，再复制对象，最后写远程引用
+void SomeObj::push(const std::string& remotename, const std::string& branchname) {
+    const std::string remoteid = Refs::ReadRemoteBranchId(remotename, branchname);
+    const std::string curname = Refs::ReadHead(), curid = Refs::ReadBranch(curname);
+    const std::string remotepath = Refs::ReadRemote(remotename);
+    if (!remoteid.empty() && !GetCurAncestors(curid).count(remoteid)) {
+        Utils::exitWithMessage("Please pull down remote changes before pushing.");
+    }
+    for (const auto& ancid : GetCurAncestors(curid)) {
+        copyfile(Repository::getGitliteDir(), remotepath, ancid);
+        for (const auto& kv : Commit::GetSnapshot(ObjStore::Read(ancid))) {
+            copyfile(Repository::getGitliteDir(), remotepath, kv.second);
+        }
+    }
+    const std::string refpath = remotepath + "/refs/heads/" + branchname;
+    Utils::writeContents(refpath, curid + "\n");
 }
 
-void SomeObj::fetch(const std::string&, const std::string&) {
-    // TODO: 将远程分支的提交与 blob 复制到本地
+//把远程分支的对象取回本地并更新跟踪分支，不动HEAD、暂存区和工作区
+void SomeObj::fetch(const std::string& remotename, const std::string& branchname) {
+    const std::string remoteid = Refs::ReadRemoteBranchId(remotename, branchname);
+    const std::string remotepath = Refs::ReadRemote(remotename);
+    if (remoteid.empty()) {
+        Utils::exitWithMessage("That remote does not have that branch.");
+    }
+    for (const auto& ancid : GetRemoteAncestors(remotepath, remoteid)) {
+        copyfile(remotepath, Repository::getGitliteDir(), ancid);
+        for (const auto& kv : Commit::GetSnapshot(ObjStore::ReadRemote(remotepath, ancid))) {
+            copyfile(remotepath, Repository::getGitliteDir(), kv.second);
+        }
+    }
+    Refs::WriteRemoteBranch(remotename, branchname, remoteid);
 }
 
-void SomeObj::pull(const std::string&, const std::string&) {
-    // TODO: fetch 后将取回的分支合并到当前分支
+//先fetch，再把取回的分支merge进当前分支
+void SomeObj::pull(const std::string& remotename, const std::string& branchname) {
+    fetch(remotename, branchname);
+    merge(remotename + "/" + branchname);
 }
 
 // ---------------- Bonus-2：diff / show ----------------
 
 void SomeObj::diff() {
-    // TODO: 比较当前提交与工作目录并输出差异，无差异时不输出
 }
 
 void SomeObj::diffWithCommit(const std::string&) {
-    // TODO: 解析 revision，比较指定提交与工作目录，无差异时不输出
 }
 
 void SomeObj::diffBetween(const std::string&, const std::string&) {
-    // TODO: 解析两个 revision 并比较对应提交，无差异时不输出
 }
 
 void SomeObj::show() {
-    // TODO: 显示当前提交及其相对第一父提交的差异
 }
 
 void SomeObj::show(const std::string&) {
-    // TODO: 显示指定提交或标签及其相对第一父提交的差异
 }

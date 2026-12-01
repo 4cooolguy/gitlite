@@ -19,4 +19,3 @@ std::map<std::string, std::string> Commit::GetSnapshot(const std::string& payloa
     }
     return snapshot;
 }
-// 建议类 Commit 的实现文件，可按需使用或删除。

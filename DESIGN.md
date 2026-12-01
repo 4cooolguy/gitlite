@@ -14,8 +14,9 @@
 | `include/SomeObj.h` + `src/SomeObj.cpp` | 全部命令的实现；`SomeObj.cpp` 内还有一批静态辅助函数 |
 | `include/Utils.h` + `src/Utils.cpp` | SHA-1、文件读写、目录操作、路径拼接、打印与退出 |
 | `include/Repository.h` + `src/Repository.cpp` | 只返回 `.gitlite` 目录名（`main.cpp` 的 `checkCWD` 依赖它） |
-| `include/ObjStore.h` + `src/ObjStore.cpp` | blob / commit 对象的存储、读取、路径计算、存在性判断 |
-| `include/Refs.h` + `src/Refs.cpp` | HEAD、分支、标签的读写与列举 |
+| `include/GitliteException.h` + `src/GitliteException.cpp` | 课程骨架自带的异常类（消息 + `what()`），当前项目未使用 |
+| `include/ObjStore.h` + `src/ObjStore.cpp` | blob / commit 对象的存储、读取、路径计算、存在性判断；另有按任意远端路径读取对象的 `GetRemotePath` / `ReadRemote` |
+| `include/Refs.h` + `src/Refs.cpp` | HEAD、分支、标签、远程配置与远程跟踪分支的读写与列举 |
 | `include/Index.h` + `src/Index.cpp` | 暂存区：`added`（文件名 → blob id）和 `removed`（文件名集合） |
 | `include/Commit.h` + `src/Commit.cpp` | 唯一接口 `GetSnapshot(payload)`：从 commit 载荷解析出快照表 |
 | `include/Ignore.h` + `src/Ignore.cpp` | 读取 `.gitliteignore`，按“最后一条匹配规则”决定是否忽略 |
@@ -43,8 +44,8 @@
 | `SomeObj`    | 无                                                                                       | 20 个命令的实现入口                                                          |
 | `Utils`      | 无                                                                                       | 纯工具函数：SHA-1、文件读写、目录遍历、路径拼接、打印退出、路径判断                                 |
 | `Repository` | 无                                                                                       | `getGitliteDir()` 返回 `.gitlite`                                      |
-| `ObjStore`   | 无                                                                                       | 把对象按 `objects/<前两位>/<后38位>` 落盘；`Store` 幂等，`Read` 去掉 `type len\0` 信头  |
-| `Refs`       | 无                                                                                       | 读写 `HEAD`、`refs/heads/*`、`refs/tags/*`；这些文件都是单行 40 位 id              |
+| `ObjStore`   | 无                                                                                       | 把对象按 `objects/<前两位>/<后38位>` 落盘；`Store` 幂等，`Read` 去掉 `type len\0` 信头；`ReadRemote` 按远端路径直接读对象（不复制） |
+| `Refs`       | 无                                                                                       | 读写 `HEAD`、`refs/heads/*`、`refs/tags/*`、远程配置 `remotes/<name>` 与远程跟踪分支 `refs/remotes/*`；这些文件都是单行 40 位 id（远程配置是路径） |
 | `Index`      | `static std::map<std::string,std::string> added`；`static std::set<std::string> removed` | 暂存区；负责 `Load` / `Save` / `Clear`                                     |
 | `Commit`     | 无                                                                                       | 只有 `GetSnapshot(payload)`，把 commit 载荷里的 `file:` 行解析成 `文件名 → blob id` |
 | `Ignore`     | 无                                                                                       | 每次调用都重新读取 `.gitliteignore`                                           |
@@ -55,7 +56,7 @@
 
 ## 2. 核心类与命令实现原理
 
-### 2.1 状态模型：tracked / staged / worktree 到底是什么
+### 2.1 状态模型：tracked / staged
 
 在本项目里，一个文件名的状态由三个独立位置共同决定：
 
@@ -205,11 +206,11 @@ Date: <本地时区格式>
 
 #### `global-log`
 
-- 收集起点：所有本地分支头（`refs/heads/*`）和所有标签指向的 commit。
+- 收集起点：所有本地分支头（`refs/heads/*`）、所有远程跟踪分支（`refs/remotes/<remote>/*`，遍历 `remotes/` 下的配置文件逐个枚举）和所有标签指向的 commit。
 - 用 DFS + `vis` 集合遍历全部可达 commit，记录每个 commit 的时间戳。
 - 按 **时间戳降序、时间相同则 id 字典序升序** 排序，逐个打印。
 
-**边界**：它不从远程跟踪分支（`refs/remotes/`）出发，因为当前 Basic/Comp 测试不涉及远程。
+**边界**：`Utils::plainFilenamesIn` 只收集普通文件（`DT_REG`），而 `refs/remotes/` 下面全是目录，所以不能直接列举它；改为枚举 `remotes/` 下的配置文件（每个文件是一个远程名），再进入 `refs/remotes/<remote>/` 列举分支。
 
 #### `tag` / `listTags`
 
@@ -226,7 +227,7 @@ Date: <本地时区格式>
 
 输出分为五段：
 
-1. **Branches**：列出 `refs/heads/` 下的本地分支，当前分支前加 `*`。
+1. **Branches**：本地分支（`refs/heads/`）与远程跟踪分支（显示为 `<remote>/<branch>`）合并成一个列表，**统一按字典序排序后**再输出，当前分支（`name == ReadHead()`）前加 `*`。
 2. **Staged Files**：打印 `Index::added` 的键（按 `std::map` 自动字典序）。
 3. **Removed Files**：打印 `Index::removed`（按 `std::set` 自动字典序）。
 4. **Modifications Not Staged For Commit**：
@@ -245,7 +246,7 @@ Date: <本地时区格式>
 
 #### `branch`
 
-- 若分支已存在 → `A branch with that name already exists.`
+- 若同名分支或同名远程已存在 → `A branch with that name already exists.`（本地分支与远程共享同一顶层命名空间）
 - 否则以当前 HEAD commit id 创建新分支引用，**不切换 HEAD**。
 
 #### `rmBranch`
@@ -265,6 +266,8 @@ Date: <本地时区格式>
 - `Refs::WriteHead(branchname)` 切换 HEAD。
 - 清空暂存区。
 
+**边界**：`checkout R1/master` 不需要任何额外分支——`Refs::ReadBranch` 在 `refs/heads/` 找不到时会回退读 `refs/remotes/<全名>`，于是远程跟踪分支天然可作为 checkout / merge 的目标；而 `WriteHead` 写入的就是 `R1/master` 这整个字符串，对 `ReadBranch` 的回退查找依然成立。
+
 #### `checkoutFile(filename)` / `checkoutFileInCommit(revision, filename)`
 
 这两个命令**不修改暂存区**，只调用 `CoverFile` 用指定 commit（或 HEAD）中的 blob 覆盖工作文件。
@@ -282,7 +285,9 @@ Date: <本地时区格式>
 
 1. 若暂存区非空 → `You have uncommitted changes.`
 2. 若给定分支就是当前分支 → `Cannot merge a branch with itself.`
-3. 若给定分支不存在 → `A branch with that name does not exist.`
+3. 若给定分支不存在 → `A branch with that name does not exist.`（`ReadBranch` 的回退使 `merge R1/master` 直接可用，错误消息仍按“分支”措辞）
+
+**边界**：merge 只会写入当前分支头 `curname`，从不回写给定的远程跟踪分支；消息文本为 `Merged <给定分支全名> into <当前分支>.`。
 
 #### 步骤 2：找分割点
 
@@ -349,6 +354,68 @@ std::string splitid = FindSplitPoint(curid, givenid);
 - 用 `mergecommit(curid, givenid, mergedsnap, "Merged ... into ....")` 创建有两个 parent 的 commit。
 - 把当前分支头移到新 commit id，清空并保存 index。
 
+### 2.8 Bonus：remote（`add-remote` / `rm-remote` / `push` / `fetch` / `pull`）
+
+#### 设计模型
+
+“远程仓库”就是磁盘上另一个完整的 `.gitlite` 仓库目录。本地只保存三类数据：
+
+| 数据     | 位置                                        | 含义                          |
+| ------ | ----------------------------------------- | --------------------------- |
+| 远程配置   | `.gitlite/remotes/<name>`                 | 一行：远程仓库根目录的原始路径             |
+| 远程跟踪分支 | `.gitlite/refs/remotes/<remote>/<branch>` | 上一次 fetch / pull 取回的远程分支 id |
+| 远程实体分支 | `<remotePath>/refs/heads/<branch>`        | 远程仓库自己的分支文件                 |
+
+三处的写入方互不重叠：配置由 `add-remote` 写，跟踪分支由 `fetch` 写，实体分支由 `push` 写。
+
+#### `ReadBranch` 回退是整套设计的枢纽
+
+`Refs::ReadBranch(name)` 先在 `refs/heads/<name>` 找，找不到再读 `refs/remotes/<name>`（`name` 允许含 `/`）。于是 `R1/master` 对上层命令来说“就是一个分支名”：checkout、merge 都无需任何远程特判。但写入严格分家：`WriteBranch` 只写 `refs/heads/`，`WriteRemoteBranch` 只写 `refs/remotes/`
+
+
+#### `addRemote` / `rmRemote`
+
+- `addRemote`：若同名远程已存在（`ReadRemote` 非空）或同名本地分支已存在（`ReadBranch` 非空）→ `A remote with that name already exists.`；否则原样保存路径。**不检查该路径是否真实存在**——那个检查推迟到真正使用远程的 push / fetch / pull。
+- `rmRemote`：不存在 → `A remote with that name does not exist.`；否则 `Refs::RemoveRemote`：删配置文件，逐个删跟踪分支文件并 `rmdir` 目录。这里用 `std::remove` 而不是 `restrictedDelete`——后者校验 `<parentDir>/.gitlite`，对 `refs/` 下的路径永远不成立，会直接抛异常。
+
+#### `copyfile(curdir, givendir, id)`——对象复制原语
+
+给定对象 id，若 `givendir/objects/<前2>/<后38>` 已存在则跳过，否则把 `curdir` 下同名对象文件按字节原样写出。内容寻址保证“同一 id 必同一内容”，所以“跳过已存在”天然幂等，无需比较内容。
+
+#### `push(remote, branch)` 五步
+
+1. 读远程该分支的**当前实体 ref** `<remotePath>/refs/heads/<branch>`（`ReadRemoteBranchId`，同时负责“远程目录不存在”检查）；分支文件不存在时返回空串。
+2. 读本地当前分支头 `curid`。
+3. 若远程分支已存在且 `curid` 的祖先集合（`GetCurAncestors`，含自身）不含它 → `Please pull down remote changes before pushing.`（拒绝非快进）。
+4. 遍历 `GetCurAncestors(curid)`，对每个 commit 及其快照里的每个 blob 调 `copyfile` 复制到远程。
+5. 把 `<remotePath>/refs/heads/<branch>` 写为 `curid + "\n"`。
+
+**边界**：push 不写本地跟踪分支（它只反映 fetch 结果），也不碰远程的 HEAD、工作目录和 index。注意第 1 步必须读远程实体 ref 而非本地跟踪 ref，否则本地跟踪可能过期，快进判断会用陈旧 id。
+
+#### `fetch(remote, branch)` 四步
+
+1. `ReadRemoteBranchId` 得到远程实体分支 id；空 → `That remote does not have that branch.`。
+2. `GetRemoteAncestors(remotepath, remoteid)`：与 `GetCurAncestors` 同形的 DFS，但用 `ObjStore::ReadRemote(remotepath, id)` 直接从**远程仓库**读 commit 载荷——不能“先复制再在本地走”，因为那样无法判断哪些对象还没复制。
+3. 对每个祖先复制 commit 与 blob。
+4. `WriteRemoteBranch(remote, branch, remoteid)` 更新跟踪分支。
+
+**边界**：fetch 不改 HEAD、index、工作目录；工作区要不要动由后续 merge / checkout 决定。
+
+#### `pull(remote, branch)`
+
+先 `fetch(remote, branch)`，再 `merge(remote + "/" + branch)`。顺序固定：先取回对象与跟踪 ref，再合并；若 merge 因未提交改动或未跟踪文件失败，fetch 的副作用（新对象、新跟踪 ref）**保留**，这是规范要求的行为。
+
+#### 错误消息
+
+| 场景 | 消息 |
+|---|---|
+| 远程名已存在（或与本地分支同名） | `A remote with that name already exists.` |
+| 远程名不存在（rm-remote） | `A remote with that name does not exist.` |
+| 远程目录不可用（含配置不存在/路径不是目录） | `Remote directory not found.` |
+| fetch 的分支在远程不存在 | `That remote does not have that branch.` |
+| push 非快进 | `Please pull down remote changes before pushing.` |
+| pull 中合并失败 | 沿用 merge 自己的消息 |
+
 ---
 
 ## 3. 持久化设计
@@ -373,9 +440,12 @@ std::string splitid = FindSplitPoint(curid, givenid);
 ├── index                           # 暂存区
 ├── objects/
 │   └── <id 前 2 位>/<id 后 38 位>   # blob / commit 对象载荷
+├── remotes/
+│   └── <remote>                    # 一行：远程仓库根目录路径
 └── refs/
     ├── heads/<branch>              # 本地分支头
-    └── tags/<tag>                  # 标签目标
+    ├── tags/<tag>                  # 标签目标
+    └── remotes/<remote>/<branch>   # 远程跟踪分支（最近一次 fetch 的 id）
 ```
 
 **为什么对象要分两层目录？** 仿照Git，减轻objects存太多文件搜索的压力
@@ -427,14 +497,21 @@ file: <blob id> <文件名>
 | `HEAD` | 一行当前分支名，如 `master` |
 | `refs/heads/<b>` | 一行 40 位 commit id |
 | `refs/tags/<t>` | 一行 40 位 commit id |
+| `refs/remotes/<r>/<b>` | 一行 40 位 commit id（最近一次 fetch 时的远程分支） |
+| `remotes/<r>` | 一行远程仓库根目录路径，存原文、不规范化 |
 | `index` | 每行一条，按文件名字典序；`A <blob id> <文件名>` 表示待添加，`D <文件名>` 表示待删除 |
+
+对这些单行文件，读出时统一 `TreatedLine`：截到第一个 `\n`、去掉行尾 `\r`。
+
+**读写方向规则**：`ReadBranch` 会跨命名空间回退（先 `refs/heads/`，再 `refs/remotes/` 全名匹配），所以 `R1/master` 可以被 checkout / merge 直接当分支名使用；但所有写操作只落在自己所属的目录（`WriteBranch` → `refs/heads/`，`WriteRemoteBranch` → `refs/remotes/`），绝不“写回退”。
 
 `index` 只需这两种状态即可覆盖全部规范要求：`add` 写 `A`、`rm` 写 `D`，二者可相互抵消（内容与 HEAD 相同时两条都清除），`commit` 后清空。
 
 ### 3.5 写入与复制规则
 
 - **幂等写入**：`ObjStore::Store` 先 `Has(id)` 检查，已存在则跳过。同一 id 必对应同一内容，因此 `push` / `fetch` 中“不覆盖已有对象”自然成立。
-- **删除只删引用**：`rm-branch` 只删除 `refs/heads/` 下的文件，绝不碰 `objects/`。
+- **删除只删引用**：`rm-branch` 只删除 `refs/heads/` 下的文件，绝不碰 `objects/`；`rm-remote` 同理只删配置与跟踪 ref。
+- **远程只读**：`ObjStore::GetRemotePath` / `ReadRemote` 对远程仓库只读不写；对远程目录的写入只有 `push` 的两件事——复制对象文件和覆写 `<remotePath>/refs/heads/<branch>`。
 
 ---
 
@@ -445,3 +522,7 @@ file: <blob id> <文件名>
 3. **错误优先**：所有命令都先完成全部只读检查，再开始写入；失败时工作目录保持原样。
 4. **merge 的 BFS 分割点**：确保找到“最近”公共祖先，而不是任意公共祖先。
 5. **merge 冲突块**：非空侧末尾强制补 `\n`，空侧直接为空，避免 `>>>>>>>` 前多出一个空行或少一个换行。
+6. **远程跟踪分支单独命名空间**：`refs/remotes/` 与 `refs/heads/` 分开存，再由 `ReadBranch` 回退统一访问——checkout / merge / status 全都不用改，只有写操作需要区分。
+7. **fetch 直接读远程载荷**：用 `ObjStore::ReadRemote` 在远程目录里解析历史，再决定复制哪些对象，避免“先全量复制再遍历”的低效与边界问题。
+8. **push 以远程实体 ref 为准**：本地跟踪 ref 可能过期，快进判断必须读 `<remotePath>/refs/heads/<branch>`。
+9. **pull 顺序固定 fetch → merge**：fetch 的副作用（对象与跟踪 ref）先落盘；merge 失败时它们保留，符合规范。

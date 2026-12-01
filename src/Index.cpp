@@ -17,7 +17,7 @@ void Index::Clear() {
 void Index::Load() {
     Clear();
     std::string path = Repository::getGitliteDir() + "/index";
-    if (!Utils::isFile(path)) return ; 
+    if (!Utils::isFile(path)) return ;
     std::string content = Utils::readContentsAsString(path);
     std::string line;
     std::istringstream stream(content);

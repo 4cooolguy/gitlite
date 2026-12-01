@@ -8,8 +8,8 @@
 class Index {
     public:
         static std::map<std::string, std::string> added;
-        static std::set<std::string> removed; 
-        
+        static std::set<std::string> removed;
+
         static void Load();
         static void Save();
         static void Clear();
